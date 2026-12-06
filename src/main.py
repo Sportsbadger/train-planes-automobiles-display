@@ -45,11 +45,9 @@ from plane_alert import (
 )
 from open import isRun
 from departure_loop import (
-    advance_loop_index,
     build_loop_state,
     get_looped_departures,
     ordinal,
-    timed_loop_index,
 )
 from transport_modes import (
     TRANSITION_IMAGE_NAMES,
@@ -67,7 +65,12 @@ from refresh_cache import AsyncRefreshCache
 from bitmap_cache import BitmapTextCache
 from scroll_sync import (
     SCROLL_REQUIRED_CYCLES,
+    DETAIL_SCROLL_PAUSE_S,
+    TRAIN_SCROLL_PAUSE_S,
     ScrollCompletion,
+    ScrollGeometry,
+    ScrollMotion,
+    departure_loop_frame,
     mode_scroll_required_cycles,
 )
 
@@ -171,8 +174,9 @@ PREFETCH_LEAD_TIME_S = 10.0
 PLANE_ENTRY_SCROLL_MULTIPLIER = 2.0
 STATIC_SNAPSHOT_INTERVAL_S = 60.0
 SCROLL_SNAPSHOT_INTERVAL_S = 0.02
-SCROLL_CYCLE_SAFETY_FRAMES = 5
-SCROLL_EXIT_VIEWPORT_WIDTH = 256
+TRAIN_LOOP_BLOCK_HEIGHT = 24
+# A single timestamp shared by every hotspot on both displays in a frame.
+render_frame_time = time.monotonic()
 SCROLL_SYNCED_MODES = {"adsb", "adsb-records", "plane-alert"}
 
 
@@ -185,14 +189,16 @@ def mode_entry_interval_s(
     base_interval = max(1.0, float(app_config["loopDepartureInterval"]))
     if mode in {"adsb", "plane-alert"}:
         base_interval *= PLANE_ENTRY_SCROLL_MULTIPLIER
+    elif mode == "train":
+        base_interval = max(base_interval, TRAIN_LOOP_BLOCK_HEIGHT / app_config["scrollSpeed"])
 
     return max(base_interval, max_mode_scroll_duration_s(mode, value, app_config))
 
 
 def effective_scroll_frame_interval_s(app_config: dict[str, Any]) -> float:
     """Return the slowest expected frame interval for scroll animation."""
-    target_fps = max(1.0, float(app_config.get("targetFPS") or 1.0))
-    return max(SCROLL_SNAPSHOT_INTERVAL_S, 1.0 / target_fps)
+    target_fps = float(app_config.get("targetFPS") or 0)
+    return max(SCROLL_SNAPSHOT_INTERVAL_S, 1.0 / target_fps) if target_fps > 0 else SCROLL_SNAPSHOT_INTERVAL_S
 
 
 def max_mode_scroll_duration_s(
@@ -207,6 +213,7 @@ def max_mode_scroll_duration_s(
     return max(
         scroll_animation_duration_s(
             text,
+            speed=app_config["scrollSpeed"],
             frame_interval_s=effective_scroll_frame_interval_s(app_config),
             cycles=mode_scroll_required_cycles(mode),
         )
@@ -254,26 +261,14 @@ def mode_scroll_texts(
 def scroll_animation_duration_s(
     text: str,
     *,
-    initial_pause_frames: int = 50,
-    final_pause_frames: int = 8,
+    speed: float,
     frame_interval_s: float = SCROLL_SNAPSHOT_INTERVAL_S,
     cycles: int = SCROLL_REQUIRED_CYCLES,
-    viewport_width: int = SCROLL_EXIT_VIEWPORT_WIDTH,
 ) -> float:
-    """Return seconds needed for ``renderStations`` to fully exit twice."""
-    if not text:
-        return 0.0
-
+    """Estimate actual scroll time plus a frame-boundary allowance per cycle."""
     text_width, text_height, _bitmap = cachedBitmapText(text, font)
-    frames = (
-        text_height
-        + max(0, initial_pause_frames)
-        + text_width
-        + max(0, viewport_width)
-        + max(0, final_pause_frames)
-        + SCROLL_CYCLE_SAFETY_FRAMES
-    )
-    return frames * frame_interval_s * max(1, cycles)
+    duration = ScrollGeometry(text_width, text_height, speed).duration_s
+    return (duration + 2 * frame_interval_s) * max(1, cycles)
 
 
 def mode_entry_count(
@@ -304,52 +299,19 @@ def mode_entry_count(
 
 def renderStations(
     stations,
-    initial_pause_frames=20,
+    initial_pause_s=TRAIN_SCROLL_PAUSE_S,
     completion: ScrollCompletion | None = None,
 ):
-    pixels_left = 1
-    pixels_up = 0
-    has_elevated = False
-    pause_count = 0
     txt_width, txt_height, bitmap = cachedBitmapText(stations, font)
+    motion = ScrollMotion(
+        ScrollGeometry(txt_width, txt_height, config["scrollSpeed"], initial_pause_s),
+        completion,
+    )
 
     def drawText(draw, *_):
-        nonlocal pixels_left, pixels_up, has_elevated, pause_count
-
-        if completion is not None and completion.complete:
-            return
-
-        if has_elevated:
-            # slide the bitmap left until it's fully out of view
-            draw.bitmap((pixels_left - 1, 0), bitmap, fill="yellow")
-            if -pixels_left > txt_width:
-                pause_count += 1
-                if pause_count >= 8:
-                    if completion is not None:
-                        completion.mark_cycle_complete()
-                        if completion.complete:
-                            return
-                    pixels_left = 1
-                    pixels_up = 0
-                    has_elevated = False
-                    pause_count = 0
-                return
-
-            pause_count = 0
-            pixels_left -= 1
-            return
-
-        # slide the bitmap up from the bottom of its viewport until fully visible
-        draw.bitmap((0, txt_height - pixels_up), bitmap, fill="yellow")
-        if pixels_up >= txt_height:
-            pause_count += 1
-            if pause_count > initial_pause_frames:
-                has_elevated = True
-                pixels_up = 0
-                pause_count = 0
-            return
-
-        pixels_up += 1
+        position = motion.sample(render_frame_time)
+        if position is not None:
+            draw.bitmap(position, bitmap, fill="yellow")
 
     return drawText
 
@@ -799,34 +761,22 @@ def drawSignage(device, width, height, data):
     )
 
     loop_row_gap = 12
-    loop_block_height = loop_row_gap * 2
-    loop_frame_interval = 0.02
+    loop_block_height = TRAIN_LOOP_BLOCK_HEIGHT
+    loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
 
     def get_loop_render_state() -> tuple[list[tuple[int, dict[str, str]]], list[tuple[int, dict[str, str]]], int]:
-        global loopPixelsUp, loopPauseCount, loopHasElevated
-
-        current = get_looped_departures(loop_state.departures, loop_state.index)
-        next_index = advance_loop_index(loop_state.index, len(loop_state.departures))
-        upcoming = get_looped_departures(loop_state.departures, next_index)
-
-        interval_s = float(config["loopDepartureInterval"])
-        total_frames = max(loop_block_height, int(interval_s / loop_frame_interval))
-        pause_frames = max(0, total_frames - loop_block_height)
-
-        if loopHasElevated:
-            loopPixelsUp += 1
-            if loopPixelsUp >= loop_block_height:
-                loop_state.index = next_index
-                loopPixelsUp = 0
-                loopHasElevated = 0
-                loopPauseCount = 0
-        else:
-            loopPauseCount += 1
-            if loopPauseCount >= pause_frames:
-                loopHasElevated = 1
-                loopPauseCount = 0
-
-        return current, upcoming, loopPixelsUp
+        current_index, next_index, pixel_offset = departure_loop_frame(
+            render_frame_time - loop_state.last_update,
+            len(loop_state.departures),
+            float(config["loopDepartureInterval"]),
+            loop_block_height,
+            config["scrollSpeed"],
+        )
+        return (
+            get_looped_departures(loop_state.departures, current_index),
+            get_looped_departures(loop_state.departures, next_index),
+            pixel_offset,
+        )
 
     def draw_loop_destination(
         draw: ImageDraw.ImageDraw,
@@ -1043,7 +993,7 @@ def drawAdsbSignage(
         10,
         renderStations(
             scroll_text,
-            initial_pause_frames=50,
+            initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
         ),
         interval=loop_frame_interval,
@@ -1166,15 +1116,12 @@ def drawAdsbRecordsSignage(
     loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
 
     entry_interval = mode_entry_interval_s("adsb-records", config, boards)
-    page_elapsed_s = (
-        entry_index * entry_interval
-        if entry_index is not None
-        else mode_elapsed_s if mode_elapsed_s is not None else time.monotonic()
-    )
+    page_elapsed_s = mode_elapsed_s if mode_elapsed_s is not None else time.monotonic()
     board, record_rows = select_record_display_page(
         boards,
         page_elapsed_s,
         entry_interval,
+        entry_index=entry_index,
     )
     if board is None:
         return drawBlankSignage(
@@ -1199,7 +1146,7 @@ def drawAdsbRecordsSignage(
         10,
         renderStations(
             scroll_text,
-            initial_pause_frames=50,
+            initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
         ),
         interval=loop_frame_interval,
@@ -1349,7 +1296,7 @@ def drawPlaneAlertSignage(
         10,
         renderStations(
             scroll_text,
-            initial_pause_frames=50,
+            initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
         ),
         interval=loop_frame_interval,
@@ -1860,7 +1807,7 @@ try:
                         elif aircraft is not False:
                             activeScrollCompletion = ScrollCompletion(
                                 SCROLL_REQUIRED_CYCLES,
-                            )
+                            ) if aircraft else None
                             virtual = drawAdsbSignage(
                                 device,
                                 width=widgetWidth,
@@ -1929,7 +1876,7 @@ try:
                         elif boards is not False:
                             activeScrollCompletion = ScrollCompletion(
                                 mode_scroll_required_cycles("adsb-records"),
-                            )
+                            ) if boards else None
                             virtual = drawAdsbRecordsSignage(
                                 device,
                                 width=widgetWidth,
@@ -1996,7 +1943,7 @@ try:
                         elif alerts is not False:
                             activeScrollCompletion = ScrollCompletion(
                                 SCROLL_REQUIRED_CYCLES,
-                            )
+                            ) if alerts else None
                             virtual = drawPlaneAlertSignage(
                                 device,
                                 width=widgetWidth,
@@ -2059,6 +2006,7 @@ try:
                     timeAtStart = time.time()
 
                 timeNow = time.time()
+                render_frame_time = time.monotonic()
                 virtual.refresh()
                 if config['dualScreen']:
                     virtual1.refresh()
@@ -2077,3 +2025,4 @@ finally:
         refreshExecutor.shutdown(wait=False, cancel_futures=True)
 # except KeyError as err:
 #     print(f"Error: Please ensure the {err} environment variable is set")
+

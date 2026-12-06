@@ -1,9 +1,103 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 SCROLL_REQUIRED_CYCLES = 2
 STATS_SCROLL_REQUIRED_CYCLES = 1
+DEFAULT_SCROLL_SPEED = 50.0  # pixels per second
+MIN_SCROLL_SPEED = 1.0
+MAX_SCROLL_SPEED = 200.0
+TRAIN_SCROLL_PAUSE_S = 0.4
+DETAIL_SCROLL_PAUSE_S = 1.0
+SCROLL_EXIT_PAUSE_S = 0.16
+
+
+def parse_scroll_speed(value: str | None) -> float:
+    """Return a valid positive speed, or the default for malformed input."""
+    try:
+        speed = float(value) if value else DEFAULT_SCROLL_SPEED
+    except ValueError:
+        return DEFAULT_SCROLL_SPEED
+    if not isfinite(speed):
+        return DEFAULT_SCROLL_SPEED
+    return max(MIN_SCROLL_SPEED, min(MAX_SCROLL_SPEED, speed))
+
+
+@dataclass(frozen=True)
+class ScrollGeometry:
+    """The geometry and time-based pauses for one text scroll cycle."""
+
+    width: int
+    height: int
+    speed: float
+    initial_pause_s: float = DETAIL_SCROLL_PAUSE_S
+    exit_pause_s: float = SCROLL_EXIT_PAUSE_S
+
+    @property
+    def duration_s(self) -> float:
+        return (self.height + self.width) / self.speed + self.initial_pause_s + self.exit_pause_s
+
+    def position(self, elapsed_s: float) -> tuple[int, int]:
+        """Sample bitmap coordinates from elapsed time, not rendered frames."""
+        elapsed = max(0.0, elapsed_s)
+        rise_s = self.height / self.speed
+        if elapsed < rise_s:
+            return 0, max(0, self.height - int(elapsed * self.speed))
+        slide_elapsed = max(0.0, elapsed - rise_s - self.initial_pause_s)
+        return -min(self.width, int(slide_elapsed * self.speed)), 0
+
+
+@dataclass
+class ScrollMotion:
+    """Render-driven cycle completion with real-time pixel movement.
+
+    Each new cycle starts when the preceding one has actually been rendered
+    through its exit. A long render stall cannot count unseen cycles.
+    """
+
+    geometry: ScrollGeometry
+    completion: ScrollCompletion | None = None
+    started_at: float | None = None
+
+    def sample(self, now: float) -> tuple[int, int] | None:
+        if self.completion is not None and self.completion.complete:
+            return None
+        if self.started_at is None:
+            self.started_at = now
+        elapsed = max(0.0, now - self.started_at)
+        if elapsed >= self.geometry.duration_s:
+            if self.completion is not None:
+                self.completion.mark_cycle_complete()
+                if self.completion.complete:
+                    return None
+            self.started_at = now
+            elapsed = 0.0
+        return self.geometry.position(elapsed)
+
+
+def departure_loop_frame(
+    elapsed_s: float,
+    departure_count: int,
+    interval_s: float,
+    block_height: int,
+    speed: float,
+) -> tuple[int, int, int]:
+    """Return current/next pair indexes and a shared vertical pixel offset.
+
+    All columns sample the same frame timestamp. Odd counts finish with a
+    single departure rather than wrapping to an overlapping pair.
+    """
+    if departure_count <= 0:
+        return 0, 0, 0
+    page_count = (departure_count + 1) // 2
+    slide_s = block_height / speed
+    period_s = max(interval_s, slide_s)
+    elapsed = max(0.0, elapsed_s)
+    page = int(elapsed // period_s) % page_count
+    within = elapsed % period_s
+    offset = int(max(0.0, within - (period_s - slide_s)) * speed)
+    return page * 2, ((page + 1) % page_count) * 2, min(block_height, offset)
 
 
 @dataclass
@@ -39,3 +133,4 @@ def mode_scroll_required_cycles(mode: str) -> int:
     if mode == "adsb-records":
         return STATS_SCROLL_REQUIRED_CYCLES
     return SCROLL_REQUIRED_CYCLES
+

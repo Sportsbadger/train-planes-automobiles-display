@@ -147,6 +147,20 @@ def test_select_record_display_page_keeps_full_window_cycle_together():
     assert week_board is boards[1]
     assert [record.metric for record in week_rows] == ["highest"]
 
+    # Completed scrolls have an exact page index, independent of the speed-
+    # derived (possibly fractional) interval used for the elapsed-time mode.
+    for page, (_now, expected_metrics) in enumerate(expected_day_pages):
+        board, rows = select_record_display_page(
+            boards, now=0.0, interval_s=13.37, entry_index=page,
+        )
+        assert board is boards[0]
+        assert [record.metric for record in rows] == expected_metrics
+    board, rows = select_record_display_page(
+        boards, now=0.0, interval_s=13.37, entry_index=4,
+    )
+    assert board is boards[1]
+    assert [record.metric for record in rows] == ["highest"]
+
 
 def test_normalize_record_windows_accepts_requested_totals():
     assert normalize_record_windows("24hr,7 day,All Time") == [
@@ -223,3 +237,4 @@ def test_trim_adsb_record_store_dry_run_does_not_write(tmp_path):
         for board in boards
         for record in board.records
     )
+

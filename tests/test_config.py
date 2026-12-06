@@ -7,6 +7,15 @@ sys.path.append(str(PROJECT_ROOT / "src"))
 from config import loadConfig  # noqa: E402
 
 
+def test_scroll_speed_environment_variable(monkeypatch):
+    monkeypatch.delenv("scrollSpeed", raising=False)
+    assert loadConfig()["scrollSpeed"] == 50.0
+    monkeypatch.setenv("scrollSpeed", "30.5")
+    assert loadConfig()["scrollSpeed"] == 30.5
+    monkeypatch.setenv("scrollSpeed", "bad")
+    assert loadConfig()["scrollSpeed"] == 50.0
+
+
 def test_adsb_config_defaults_to_disabled_train_only(monkeypatch):
     for key in [
         "adsbEnabled",
@@ -266,3 +275,4 @@ def test_adsb_records_mode_enables_adsb_and_store_path(monkeypatch):
     assert config["transport"]["modes"] == "train,adsb-records"
     assert config["adsb"]["recordsStorePath"] == "/tmp/display-records.json"
     assert config["adsb"]["recordsWindows"] == ["day", "forever"]
+
