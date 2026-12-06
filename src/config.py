@@ -2,6 +2,7 @@ import os
 import re
 
 from adsb_records import normalize_record_windows
+from scroll_sync import parse_scroll_speed
 
 
 DEFAULT_ADSB_RECORDS_STORE_PATH = "/data/adsb-records.json"
@@ -128,6 +129,7 @@ def loadConfig():
     }
 
     data["targetFPS"] = int(os.getenv("targetFPS") or 70)
+    data["scrollSpeed"] = parse_scroll_speed(os.getenv("scrollSpeed"))
     data["refreshTime"] = int(os.getenv("refreshTime") or 180)
     data["fpsTime"] = int(os.getenv("fpsTime") or 180)
     data["screenRotation"] = int(os.getenv("screenRotation") or 2)
@@ -357,3 +359,4 @@ def loadConfig():
     ).lower()
 
     return data
+

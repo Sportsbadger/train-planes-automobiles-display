@@ -31,7 +31,14 @@ These environment variables are specified using the [balenaCloud dashboard](http
 | `loopDepartureInterval` | `10` (seconds between rotating the lower two rows to the next pair of departures)
 | `lastLineText` | `****Last Line****` (end-of-list marker shown centered in ADS-B and Plane-Alert lower rows)
 | `targetFPS` | `20` (Frame rate regulator FPS target; 0 disables the regulator, which will increase FPS on constrained CPU, but will run the CPU hot at 100%.)
+| `scrollSpeed` | `50` (Pixels per second for text scrolling and train-row transitions; independent of `targetFPS` and board model. Try `30` for a slower, readable display. Values are clamped to 1–200; blank, invalid or non-finite values use 50.) |
 | `debug` | `False` (Display debugging information; `True` shows the debug info permanently, any integer `>1` will show instead of the splash screen for that number of seconds)
+
+### Scroll speed on different Raspberry Pi models
+
+`scrollSpeed` controls motion using elapsed monotonic time. It applies to the train calling-at row, rotating train departure rows, ADS-B details, aircraft records, and Plane-Alert details. The default (50 pixels/second) preserves the old nominal 50-Hz scroll rate; for a Zero 2 W try `30`, then adjust to taste. Leave `targetFPS` at 70 initially, or reduce it to lower CPU use if needed: lower frame rates can make motion less smooth, but no longer deliberately slow it down. Train rows continue to rotate at `loopDepartureInterval` unless the selected speed requires more time to finish their transition. The two-scroll aircraft/Plane-Alert and one-scroll statistics protocols remain in place.
+
+The hardware can remain unchanged in application configuration: Balena manages the target board type. No Pi model selector is needed for animation speed.
 
 ## ADS-B aircraft mode (optional)
 
@@ -136,3 +143,4 @@ planeAlertNextRightTemplate={db_category} {equipment}
 If using two screens the following line needs to be added into /boot/config.txt which is achieved by using the 'Define DT overlays' option within the Device configuration screen on balenaCloud: `spi1-3cs`
 
 ![](images/overlays.png)
+

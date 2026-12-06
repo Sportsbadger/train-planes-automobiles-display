@@ -416,6 +416,8 @@ def select_record_display_page(
     now: float,
     interval_s: float,
     rows_per_page: int = 2,
+    *,
+    entry_index: int | None = None,
 ) -> tuple[AdsbRecordBoard | None, list[AdsbMetricRecord]]:
     """Select the active ADS-B record board and metric rows.
 
@@ -424,6 +426,8 @@ def select_record_display_page(
         now: Elapsed or monotonic seconds used for deterministic paging.
         interval_s: Seconds to keep each metric page active.
         rows_per_page: Maximum metric records shown in lower compact rows.
+        entry_index: Completed-scroll page number when known. Avoids converting
+            an exact index through floating-point elapsed time and back.
 
     Returns:
         Selected board and its visible metric rows. If no boards are available,
@@ -434,7 +438,7 @@ def select_record_display_page(
 
     safe_interval = max(interval_s, 1.0)
     safe_rows = max(1, rows_per_page)
-    page_index = int(now // safe_interval) % record_mode_entry_count(
+    page_index = (entry_index if entry_index is not None else int(now // safe_interval)) % record_mode_entry_count(
         boards,
         safe_rows,
     )
@@ -715,3 +719,4 @@ def _clean_text(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+

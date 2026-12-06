@@ -5,6 +5,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 BALENA_YML = PROJECT_ROOT / "balena.yml"
 
 
+def test_balena_default_scroll_speed_is_explicit():
+    assert "scrollSpeed: 50" in BALENA_YML.read_text(encoding="utf-8")
+
+
 def test_balena_defaults_use_live_plane_alert_stream():
     text = BALENA_YML.read_text(encoding="utf-8")
 
@@ -26,3 +30,4 @@ def test_balena_adsb_records_default_uses_persistent_data_path():
 
     assert "adsbRecordsStorePath: /data/adsb-records.json" in text
     assert "adsbRecordsWindows: 24hr,7 day,All Time" in text
+
