@@ -68,4 +68,4 @@
 
 ## Verification status
 
-Scroll motion is tested with a deterministic fake clock at 10 and 60 FPS, including pause, completion, stalls and train pair rotation. Static Python compilation and the pure scroll regression tests passed locally. Full pytest and the actual OLED/SPI behavior require the hardware-independent CI runner / a device test respectively. Record performance estimates above are not measured; collect metrics before claiming improvements.
+Scroll motion is tested with a deterministic fake clock at 10 and 60 FPS, including pause, completion, stalls and train pair rotation. Static Python compilation and 13 dependency-free scroll/Balena checks passed locally. Full pytest passed on the [Python 3.12 GitHub Actions runner](https://github.com/Sportsbadger/train-planes-automobiles-display/actions/runs/47711671456): **108 passed**. Actual OLED/SPI behavior still requires a device test. Record performance estimates above are not measured; collect metrics before claiming improvements.

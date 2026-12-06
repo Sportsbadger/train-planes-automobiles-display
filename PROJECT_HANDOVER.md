@@ -100,6 +100,6 @@ The application image uses Python 3.12. The independent Python tests workflow ch
 ## Current development status
 
 - Latest baseline was fetched directly from GitHub at the commit above. The new scroll implementation, configuration entry, tests and docs are the intended change; no separate board model switch is needed.
-- Local syntax checks and pure scroll regressions passed. Full pytest was not available on the local environment; use the CI check and physical OLED acceptance before declaring the application validated.
+- Local syntax checks and 13 dependency-free scroll/Balena checks passed. Full pytest passed in [GitHub Actions on Python 3.12](https://github.com/Sportsbadger/train-planes-automobiles-display/actions/runs/47711671456): **108 passed**. Physical OLED acceptance is still required before declaring the deployed display validated.
 - The static full code review is recorded in `CODE_REVIEW.md`, prioritized by severity/benefit. The next sensible work is the reliability backlog (train API timeout/parser, cache failure semantics, exact mode cycle accounting and duplicate prefetch), followed by profiling CPU and persistent store I/O.
 - No production deployment is included in this change. Verify release status rather than assuming a merge deploys to Balena.
