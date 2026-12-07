@@ -17,6 +17,13 @@ class CacheSnapshot(Generic[T]):
     last_success_monotonic: float | None
     last_error: Exception | None
 
+    @property
+    def display_value(self):
+        """Distinguish an unavailable source from a first load."""
+        if self.value is None and self.last_error is not None:
+            return False
+        return self.value
+
 
 class AsyncRefreshCache(Generic[T]):
     """Refresh display data in a background thread and serve the last result.
@@ -31,6 +38,8 @@ class AsyncRefreshCache(Generic[T]):
         loader: Callable[[], T],
         refresh_interval_s: float,
         executor: ThreadPoolExecutor,
+        *,
+        name: str = "source",
     ) -> None:
         """Create an async refresh cache.
 
@@ -45,12 +54,14 @@ class AsyncRefreshCache(Generic[T]):
         self._loader = loader
         self._refresh_interval_s = refresh_interval_s
         self._executor = executor
+        self._name = name
         self._lock = Lock()
         self._future: Future[T] | None = None
         self._value: T | None = None
         self._last_attempt_monotonic: float | None = None
         self._last_success_monotonic: float | None = None
         self._last_error: Exception | None = None
+        self._failures = 0
 
     @property
     def refresh_interval_s(self) -> float:
@@ -82,7 +93,11 @@ class AsyncRefreshCache(Generic[T]):
         with self._lock:
             self._collect_completed_locked(now)
             return CacheSnapshot(
-                value=self._value,
+                value=self._value if (
+                    self._last_error is None
+                    or self._last_success_monotonic is None
+                    or now - self._last_success_monotonic < self._refresh_interval_s * 3
+                ) else None,
                 is_refreshing=self._future is not None,
                 last_success_monotonic=self._last_success_monotonic,
                 last_error=self._last_error,
@@ -109,13 +124,19 @@ class AsyncRefreshCache(Generic[T]):
             )
             if not is_stale:
                 return
+            if self._last_error is not None and not self._is_due_locked(now):
+                return
             self._last_attempt_monotonic = now
             self._future = self._executor.submit(self._loader)
 
     def _is_due_locked(self, now: float) -> bool:
         if self._last_attempt_monotonic is None:
             return True
-        return now - self._last_attempt_monotonic >= self._refresh_interval_s
+        delay = self._refresh_interval_s * min(4, 2 ** max(0, self._failures - 1))
+        reference = self._last_attempt_monotonic
+        if self._last_error is None and self._last_success_monotonic is not None:
+            reference = max(reference, self._last_success_monotonic)
+        return now - reference >= delay
 
     def _collect_completed_locked(self, now: float) -> None:
         if self._future is None or not self._future.done():
@@ -124,8 +145,15 @@ class AsyncRefreshCache(Generic[T]):
         future = self._future
         self._future = None
         try:
-            self._value = future.result()
+            result = future.result()
+            if result is False or result is None:
+                raise ValueError("Source returned an unavailable result")
+            if self._value != result:
+                self._value = result
             self._last_success_monotonic = now
             self._last_error = None
+            self._failures = 0
         except Exception as err:
             self._last_error = err
+            self._failures = min(3, self._failures + 1)
+            print(f"Warning: {self._name} refresh failed ({type(err).__name__}); attempt {self._failures}")

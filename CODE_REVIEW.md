@@ -4,6 +4,23 @@
 **Baseline:** `Main4`, commit `0712cff71c644f94a7a9fcf2f622c018d394b2d8` (PR #38).  
 **Scope:** application Python modules, unit tests, Docker/Balena manifests, documentation and CI. Findings are from static inspection, not production benchmarks. Except for the scroll-related items marked implemented, they are proposals; tackle them in separate tested changes.
 
+## Status after the 0.7.0 upgrade
+
+The original findings below are retained as review evidence. PR #41 supplied National Rail timeouts and a transition wait ceiling; PR #42 supplied scroll improvements. Release 0.7.0 addresses the following selected backlog:
+
+| Finding | Status in 0.7.0 |
+|---|---|
+| BUG-01–BUG-06 | Implemented: HTTP/SOAP handling, train parsing, cache recovery, completed-entry cycle counts, reuse of prefetched data, and automatic timezone conversion. |
+| BUG-07 | Deferred by user (general input numeric validation). |
+| BUG-08 | Position freshness implemented; receiver-wide statistics deliberately deferred. |
+| BUG-09 | Implemented: importable main, guarded runtime, both screens headless, integration tests. |
+| BUG-10 | Render elapsed timing uses monotonic time; operating-hours/blanking schedule semantics not changed by request. |
+| BUG-11 | Implemented: transactional SQLite migration, serialized record writes, pre-trim and manual backups; legacy JSON preserved. |
+| PERF-01–PERF-06 | Implemented: cached duration metadata, incremental persistent store, async route cache, unchanged history reuse/top-N selection, pre-rendered train pairs, frame deduplication, bounded bitmap caches. The source may still return all alerts. |
+| MAINT-01–MAINT-05 | Implemented code refactoring, safe typed config/defaults, version and release process, pinned dependencies, non-deploying ARM CI and headless regression tests. Real Pi build and physical acceptance results are separate verification gates. |
+
+See [Release 0.7.0](RELEASE_NOTES.md) for migration, benchmarks and deployment acceptance. The old recommendations below describe the original review, not an outstanding list of already-completed items.
+
 ## Implemented in the scroll-speed change
 
 | ID | Finding | Resolution |

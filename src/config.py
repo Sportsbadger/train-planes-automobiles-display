@@ -1,5 +1,8 @@
 import os
 import re
+import math
+import logging
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from adsb_records import normalize_record_windows
 from scroll_sync import parse_scroll_speed
@@ -37,7 +40,11 @@ def _env_int(
     minimum: int | None = None,
     maximum: int | None = None,
 ) -> int:
-    value = int(os.getenv(name) or default)
+    try:
+        value = int(os.getenv(name) or default)
+    except ValueError:
+        logging.warning("Invalid %s; using default", name)
+        value = default
     if minimum is not None and value < minimum:
         return minimum
     if maximum is not None and value > maximum:
@@ -50,7 +57,13 @@ def _env_float(
     default: float,
     minimum: float | None = None,
 ) -> float:
-    value = float(os.getenv(name) or default)
+    try:
+        value = float(os.getenv(name) or default)
+        if not math.isfinite(value):
+            raise ValueError
+    except ValueError:
+        logging.warning("Invalid %s; using default", name)
+        value = default
     if minimum is not None and value < minimum:
         return minimum
     return value
@@ -60,7 +73,14 @@ def _env_optional_float(name: str) -> float | None:
     value = os.getenv(name)
     if value in (None, ""):
         return None
-    return float(value)
+    try:
+        parsed = float(value)
+        if math.isfinite(parsed):
+            return parsed
+    except ValueError:
+        pass
+    logging.warning("Invalid %s; ignoring optional value", name)
+    return None
 
 
 def _env_optional_int(
@@ -70,7 +90,11 @@ def _env_optional_int(
     value = os.getenv(name)
     if value in (None, ""):
         return None
-    parsed = int(value)
+    try:
+        parsed = int(value)
+    except ValueError:
+        logging.warning("Invalid %s; ignoring optional value", name)
+        return None
     if minimum is not None and parsed < minimum:
         return minimum
     return parsed
@@ -128,11 +152,11 @@ def loadConfig():
         "planeAlert": {},
     }
 
-    data["targetFPS"] = int(os.getenv("targetFPS") or 70)
+    data["targetFPS"] = _env_int("targetFPS", 70, 0, 240)
     data["scrollSpeed"] = parse_scroll_speed(os.getenv("scrollSpeed"))
-    data["refreshTime"] = int(os.getenv("refreshTime") or 180)
-    data["fpsTime"] = int(os.getenv("fpsTime") or 180)
-    data["screenRotation"] = int(os.getenv("screenRotation") or 2)
+    data["refreshTime"] = _env_int("refreshTime", 120, 1)
+    data["fpsTime"] = _env_int("fpsTime", 10, 1)
+    data["screenRotation"] = _env_int("screenRotation", 2, 0, 3)
     data["screenBlankHours"] = os.getenv("screenBlankHours") or ""
     data["headless"] = False
     if os.getenv("headless", "").upper() == "TRUE":
@@ -165,7 +189,7 @@ def loadConfig():
 
     data["journey"]["outOfHoursName"] = os.getenv("outOfHoursName") or "London Paddington"
     data["journey"]["stationAbbr"] = {"International": "Intl."}
-    data["journey"]['timeOffset'] = os.getenv("timeOffset") or "0"
+    data["journey"]['timeOffset'] = str(_env_int("timeOffset", 0, -120, 120))
     data["journey"]["screen1Platform"] = parsePlatformData(os.getenv("screen1Platform"))
     data["journey"]["screen2Platform"] = parsePlatformData(os.getenv("screen2Platform"))
 
@@ -176,11 +200,11 @@ def loadConfig():
     if os.getenv("showDepartureNumbers", "").upper() == "TRUE":
         data["showDepartureNumbers"] = True
 
-    data["loopDepartureCount"] = int(os.getenv("loopDepartureCount") or 2)
+    data["loopDepartureCount"] = _env_int("loopDepartureCount", 10, 2, 10)
     if data["loopDepartureCount"] < 2:
         data["loopDepartureCount"] = 2
 
-    data["loopDepartureInterval"] = int(os.getenv("loopDepartureInterval") or 10)
+    data["loopDepartureInterval"] = _env_int("loopDepartureInterval", 10, 1)
     if data["loopDepartureInterval"] < 1:
         data["loopDepartureInterval"] = 1
 
@@ -210,6 +234,11 @@ def loadConfig():
     data["adsb"]["displayCount"] = _env_int("adsbDisplayCount", 5, minimum=1)
     data["adsb"]["homeLat"] = _env_optional_float("adsbHomeLat")
     data["adsb"]["homeLon"] = _env_optional_float("adsbHomeLon")
+    for setting, bound in (("homeLat", 90), ("homeLon", 180)):
+        value = data["adsb"][setting]
+        if value is not None and not -bound <= value <= bound:
+            logging.warning("Invalid ADS-B home coordinate; ignoring setting")
+            data["adsb"][setting] = None
     data["adsb"]["maxAgeSeconds"] = _env_float(
         "adsbMaxAgeSeconds",
         30.0,
@@ -300,6 +329,13 @@ def loadConfig():
         "planeAlertTimeOffset",
         0.0,
     )
+    time_zone = os.getenv("TZ") or "Europe/London"
+    try:
+        ZoneInfo(time_zone)
+    except (ZoneInfoNotFoundError, ValueError):
+        logging.warning("Invalid TZ; using Europe/London")
+        time_zone = "Europe/London"
+    data["planeAlert"]["displayTimezone"] = time_zone
     data["planeAlert"]["topLeftTemplate"] = (
         os.getenv("planeAlertTopLeftTemplate")
         or DEFAULT_PLANE_ALERT_TOP_LEFT_TEMPLATE
@@ -357,6 +393,10 @@ def loadConfig():
     data["transport"]["fallbackMode"] = (
         os.getenv("transportFallbackMode") or "train"
     ).lower()
+    if data["transport"]["fallbackMode"] not in {"train", "none"}:
+        # Legacy users could specify any non-train value to disable fallback.
+        logging.warning("Unknown transportFallbackMode; using unavailable screen")
+        data["transport"]["fallbackMode"] = "none"
 
     return data
 

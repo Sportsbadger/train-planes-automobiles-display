@@ -1,15 +1,39 @@
 import requests
 import re
 import xmltodict
+from xml.sax.saxutils import escape
+
+
+class TrainDataError(ValueError):
+    """National Rail did not return a usable departure board."""
+
+
+def _local_names(value):
+    if isinstance(value, dict):
+        result = {key.rsplit(':', 1)[-1]: _local_names(item)
+                  for key, item in value.items() if not key.startswith('@')}
+        return result["#text"] if set(result) == {"#text"} else result
+    if isinstance(value, list):
+        return [_local_names(item) for item in value]
+    return value
+
+
+def _items(value):
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    return [value] if isinstance(value, dict) else []
+
+
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
 
 
 def removeBrackets(originalName):
-    return re.split(r" \(", originalName)[0]
+    return re.split(r" \(", originalName)[0] if isinstance(originalName, str) else ""
 
 
 def isTime(value):
-    matches = re.findall(r"\d{2}:\d{2}", value)
-    return len(matches) > 0
+    return isinstance(value, str) and re.fullmatch(r"\d{2}:\d{2}", value) is not None
 
 
 def joinwithCommas(listIN):
@@ -30,6 +54,8 @@ def joinWithSpaces(*args):
 
 
 def prepareServiceMessage(operator):
+    if not operator:
+        return ""
     return joinWithSpaces("A" if operator not in ['Elizabeth Line', 'Avanti West Coast'] else "An", operator, "Service")
 
 
@@ -51,10 +77,10 @@ def prepareLocationName(location, show_departure_time):
 
 
 def prepareCarriagesMessage(carriages):
-    if carriages == 0:
+    if not carriages or str(carriages) == "0":
         return ""
     else:
-        return joinWithSpaces("formed of", carriages, "coaches.")
+        return joinWithSpaces("formed of", str(carriages), "coaches.")
 
 
 def ArrivalOrder(ServicesIN):
@@ -72,132 +98,83 @@ def ArrivalOrder(ServicesIN):
 
 
 def ProcessDepartures(journeyConfig, APIOut):
-    show_individual_departure_time = journeyConfig["individualStationDepartureTime"]
-    APIElements = xmltodict.parse(APIOut)
-    Services = []
+    """Parse SOAP boards without depending on namespace prefixes or optional nodes."""
+    try:
+        envelope = _mapping(_local_names(xmltodict.parse(APIOut)).get("Envelope"))
+        body = _mapping(envelope.get("Body"))
+    except Exception as err:
+        raise TrainDataError("Invalid National Rail XML") from err
+    if "Fault" in body:
+        raise TrainDataError("National Rail returned a SOAP fault")
+    response = _mapping(body.get("GetDepBoardWithDetailsResponse"))
+    board = _mapping(response.get("GetStationBoardResult"))
+    station = board.get("locationName")
+    if not isinstance(station, str) or not station:
+        raise TrainDataError("National Rail response contains no station board")
 
-    # get departure station name
-    departureStationName = APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']['lt4:locationName']
+    trains = _items(_mapping(board.get("trainServices")).get("service"))
+    buses = _items(_mapping(board.get("busServices")).get("service"))
+    services = trains + buses
+    if trains and buses:
+        def time_order(service):
+            scheduled = service.get("std")
+            if not isTime(scheduled):
+                return 24 * 60 + 120
+            hour, minute = map(int, scheduled[:5].split(":"))
+            return (hour + (24 if hour < 2 else 0)) * 60 + minute
+        services.sort(key=time_order)
 
-    # if there are only train services from this station
-    if 'lt7:trainServices' in APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']:
-        Services = APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']['lt7:trainServices']['lt7:service']
-        if isinstance(Services, dict):  # if there's only one service, it comes out as a dict
-            Services = [Services]       # but it needs to be a list with a single element
-
-        # if there are train and bus services from this station
-        if 'lt7:busServices' in APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']:
-            BusServices = APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']['lt7:busServices']['lt7:service']
-            if isinstance(BusServices, dict):
-                BusServices = [BusServices]
-            Services = ArrivalOrder(Services + BusServices)  # sort the bus and train services into one list in order of scheduled arrival time
-
-    # if there are only bus services from this station
-    elif 'lt7:busServices' in APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']:
-        Services = APIElements['soap:Envelope']['soap:Body']['GetDepBoardWithDetailsResponse']['GetStationBoardResult']['lt7:busServices']['lt7:service']
-        if isinstance(Services, dict):
-            Services = [Services]
-
-    # if there are no trains or buses
-    else:
-        Services = None
-        return None, departureStationName
-
-    # we create a new list of dicts to hold the services
-    Departures = [{}] * len(Services)
-
-    for servicenum, eachService in enumerate(Services):
-        thisDeparture = {}  # create empty dict to populate
-
-        # next we move elements of dict eachService to dict thisDeparture one by one
-
-        # get platform, if available
-        if 'lt4:platform' in eachService:
-            thisDeparture["platform"] = (eachService['lt4:platform'])
-
-        # get scheduled departure time
-        thisDeparture["aimed_departure_time"] = eachService["lt4:std"]
-
-        # get estimated departure time
-        thisDeparture["expected_departure_time"] = eachService["lt4:etd"]
-
-        # get carriages, if available
-        if 'lt4:length' in eachService:
-            thisDeparture["carriages"] = eachService["lt4:length"]
+    show_times = journeyConfig.get("individualStationDepartureTime", False)
+    departures = []
+    for service in services:
+        destinations = [
+            removeBrackets(location.get("locationName"))
+            for location in _items(_mapping(service.get("destination")).get("location"))
+        ]
+        destination = " & ".join(filter(None, destinations)) or "Unknown destination"
+        scheduled = service.get("std") or ""
+        expected = ("Cancelled" if str(service.get("isCancelled", "")).lower() == "true"
+                    else service.get("etd") or scheduled)
+        operator = service.get("operator") or ""
+        carriages = service.get("length") or 0
+        departure = {
+            "aimed_departure_time": scheduled,
+            "expected_departure_time": expected,
+            "destination_name": destination,
+            "operator": operator,
+            "carriages": carriages,
+        }
+        if isinstance(service.get("platform"), str) and service["platform"]:
+            departure["platform"] = service["platform"]
+        elif service in buses:
+            departure["platform"] = "bus"
+        portions = []
+        for section in _items(_mapping(service.get("subsequentCallingPoints")).get("callingPointList")):
+            names = []
+            for point in _items(section.get("callingPoint")):
+                name = removeBrackets(point.get("locationName"))
+                if not name:
+                    continue
+                if show_times:
+                    time = point.get("et") or point.get("at")
+                    time = time if isTime(time) else point.get("st")
+                    if isTime(time):
+                        name += f" ({time})"
+                names.append(name)
+            if names:
+                portions.append(names)
+        if len(portions) > 1:
+            calling = " with a portion going to ".join(joinwithCommas(names) for names in portions)
+        elif portions and len(portions[0]) > 1:
+            calling = joinwithCommas(portions[0]) + "."
         else:
-            thisDeparture["carriages"] = 0
-
-        # get operator, if available
-        if 'lt4:operator' in eachService:
-            thisDeparture["operator"] = eachService["lt4:operator"]
-
-        # get name of destination
-        if not isinstance(eachService['lt5:destination']['lt4:location'], list):    # the service only has one destination
-            thisDeparture["destination_name"] = removeBrackets(eachService['lt5:destination']['lt4:location']['lt4:locationName'])
-        else:  # the service splits and has multiple destinations
-            DestinationList = [i['lt4:locationName'] for i in eachService['lt5:destination']['lt4:location']]
-            thisDeparture["destination_name"] = " & ".join([removeBrackets(i) for i in DestinationList])
-
-        # get via and add to destination name
-        # if 'lt4:via' in eachService['lt5:destination']['lt4:location']:
-        #    thisDeparture["destination_name"] += " " + eachService['lt5:destination']['lt4:location']['lt4:via']
-
-            # get calling points
-        if 'lt7:subsequentCallingPoints' in eachService:  # there are some calling points
-            # check if it is a list of lists    (the train splits, so there are multiple lists of calling points)
-            # or a dict                         (the train does not split. There is one list of calling points)
-            if not isinstance(eachService['lt7:subsequentCallingPoints']['lt7:callingPointList'], dict):
-                # there are multiple lists of calling points
-                CallingPointList = eachService['lt7:subsequentCallingPoints']['lt7:callingPointList']
-                CallLists = []
-                CallListJoined = []
-                for sectionNum, eachSection in enumerate(CallingPointList):
-                    if isinstance(eachSection['lt7:callingPoint'], dict):
-                        # there is only one calling point in this list
-                        CallLists.append([prepareLocationName(eachSection['lt7:callingPoint'], show_individual_departure_time)])
-                        CallListJoined.append(CallLists[sectionNum])
-                    else:  # there are several calling points in this list
-                        CallLists.append([prepareLocationName(i, show_individual_departure_time) for i in eachSection['lt7:callingPoint']])
-
-                        CallListJoined.append(joinwithCommas(CallLists[sectionNum]))
-                        # CallListJoined.append(", ".join(CallLists[sectionNum]))
-                thisDeparture["calling_at_list"] = joinWithSpaces(
-                    " with a portion going to ".join(CallListJoined),
-                    "  --  ",
-                    prepareServiceMessage(thisDeparture["operator"]),
-                    prepareCarriagesMessage(thisDeparture["carriages"])
-                )
-
-            else:  # there is one list of calling points
-                if isinstance(eachService['lt7:subsequentCallingPoints']['lt7:callingPointList']['lt7:callingPoint'], dict):
-                    # there is only one calling point in the list
-                    thisDeparture["calling_at_list"] = joinWithSpaces(
-                        prepareLocationName(eachService['lt7:subsequentCallingPoints']['lt7:callingPointList']['lt7:callingPoint'], show_individual_departure_time),
-                        "only.",
-                        "  --  ",
-                        prepareServiceMessage(thisDeparture["operator"]),
-                        prepareCarriagesMessage(thisDeparture["carriages"])
-                    )
-                else:  # there are several calling points in the list
-                    CallList = [prepareLocationName(i, show_individual_departure_time) for i in eachService['lt7:subsequentCallingPoints']['lt7:callingPointList']['lt7:callingPoint']]
-                    thisDeparture["calling_at_list"] = joinWithSpaces(
-                        joinwithCommas(CallList) + ".",
-                        " --  ",
-                        prepareServiceMessage(thisDeparture["operator"]),
-                        prepareCarriagesMessage(thisDeparture["carriages"])
-                    )
-        else:  # there are no calling points, so just display the destination
-            thisDeparture["calling_at_list"] = joinWithSpaces(
-                thisDeparture["destination_name"],
-                "only.",
-                prepareServiceMessage(thisDeparture["operator"]),
-                prepareCarriagesMessage(thisDeparture["carriages"])
-            )
-        # print("the " + thisDeparture["aimed_departure_time"] + " calls at " + thisDeparture["calling_at_list"])
-
-        Departures[servicenum] = thisDeparture
-
-    return Departures, departureStationName
+            calling = (portions[0][0] if portions else destination) + " only."
+        departure["calling_at_list"] = joinWithSpaces(
+            calling, "--" if portions else "",
+            prepareServiceMessage(operator), prepareCarriagesMessage(carriages),
+        )
+        departures.append(departure)
+    return departures, station
 
 
 def loadDeparturesForStation(journeyConfig, apiKey, rows):
@@ -212,14 +189,14 @@ def loadDeparturesForStation(journeyConfig, apiKey, rows):
     APIRequest = """
         <x:Envelope xmlns:x="http://schemas.xmlsoap.org/soap/envelope/" xmlns:ldb="http://thalesgroup.com/RTTI/2017-10-01/ldb/" xmlns:typ4="http://thalesgroup.com/RTTI/2013-11-28/Token/types">
         <x:Header>
-            <typ4:AccessToken><typ4:TokenValue>""" + apiKey + """</typ4:TokenValue></typ4:AccessToken>
+            <typ4:AccessToken><typ4:TokenValue>""" + escape(apiKey) + """</typ4:TokenValue></typ4:AccessToken>
         </x:Header>
         <x:Body>
             <ldb:GetDepBoardWithDetailsRequest>
-                <ldb:numRows>""" + rows + """</ldb:numRows>
-                <ldb:crs>""" + journeyConfig["departureStation"] + """</ldb:crs>
-                <ldb:timeOffset>""" + journeyConfig["timeOffset"] + """</ldb:timeOffset>
-                <ldb:filterCrs>""" + journeyConfig["destinationStation"] + """</ldb:filterCrs>
+                <ldb:numRows>""" + escape(str(rows)) + """</ldb:numRows>
+                <ldb:crs>""" + escape(journeyConfig["departureStation"]) + """</ldb:crs>
+                <ldb:timeOffset>""" + escape(str(journeyConfig["timeOffset"])) + """</ldb:timeOffset>
+                <ldb:filterCrs>""" + escape(journeyConfig["destinationStation"]) + """</ldb:filterCrs>
                 <ldb:filterType>to</ldb:filterType>
                 <ldb:timeWindow>120</ldb:timeWindow>
             </ldb:GetDepBoardWithDetailsRequest>
@@ -231,7 +208,9 @@ def loadDeparturesForStation(journeyConfig, apiKey, rows):
 
     # Bound both connection and response waits so a stalled railway API cannot
     # leave the background refresh running indefinitely.
-    APIOut = requests.post(apiURL, data=APIRequest, headers=headers, timeout=(5, 15)).text
+    response = requests.post(apiURL, data=APIRequest, headers=headers, timeout=(5, 15))
+    response.raise_for_status()
+    APIOut = response.text
 
     Departures, departureStationName = ProcessDepartures(journeyConfig, APIOut)
 
