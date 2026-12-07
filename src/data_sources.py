@@ -80,4 +80,3 @@ def loadAdsbRecordsData(adsbConfig: dict[str, Any]) -> list[AdsbRecordBoard] | b
         return False
     boards = load_adsb_record_boards(Path(adsbConfig["recordsStorePath"]))
     return filter_record_boards(boards, adsbConfig["recordsWindows"])
-

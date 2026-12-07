@@ -347,39 +347,6 @@ def parse_plane_alerts(
     return result
 
 
-def _apply_time_offset(alert: PlaneAlert, offset_hours: float) -> PlaneAlert:
-    """Return a Plane-Alert row with its timestamp shifted by offset hours.
-
-    Args:
-        alert: Parsed Plane-Alert row.
-        offset_hours: Number of hours to add to the timestamp.
-
-    Returns:
-        Original row when no timestamp/offset applies, otherwise a copied row
-        with the adjusted timestamp.
-    """
-    if alert.timestamp is None or offset_hours == 0:
-        return alert
-    return PlaneAlert(
-        hex=alert.hex,
-        tail=alert.tail,
-        call=alert.call,
-        name=alert.name,
-        equipment=alert.equipment,
-        timestamp=alert.timestamp + timedelta(hours=offset_hours),
-        lat=alert.lat,
-        lon=alert.lon,
-        index=alert.index,
-        distance=alert.distance,
-        altitude=alert.altitude,
-        db_category=alert.db_category,
-        db_tag1=alert.db_tag1,
-        db_tag2=alert.db_tag2,
-        db_tag3=alert.db_tag3,
-        route=alert.route,
-    )
-
-
 def select_plane_alert_scroll_alerts(
     alerts: Sequence[PlaneAlert],
     display_count: int,

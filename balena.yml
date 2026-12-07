@@ -82,9 +82,10 @@ data:
     - adsbRecordsWindows: 24hr,7 day,All Time
     - planeAlertEnabled: True
     - transportModes: train,plane-alert
-    - modeSwitchInterval: 300
-    - modeRunCount:
-    - intermissionDuration: 2
+    - transportModeDurationSeconds: 300
+    - transportModeCycleCount:
+    - transportTransitionDurationSeconds: 2
+    - transportFallbackMode: train
     - lastLineText: '****Last Line****'
     - planeAlertSourceUrl: http://192.168.1.74:8083/cgi/stream.sh?mode=plane-alert&date=all
     - planeAlertRefreshTime: 30

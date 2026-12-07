@@ -16,11 +16,12 @@ class CacheSnapshot(Generic[T]):
     is_refreshing: bool
     last_success_monotonic: float | None
     last_error: Exception | None
+    expired: bool = False
 
     @property
     def display_value(self):
         """Distinguish an unavailable source from a first load."""
-        if self.value is None and self.last_error is not None:
+        if self.value is None and (self.last_error is not None or self.expired):
             return False
         return self.value
 
@@ -92,15 +93,16 @@ class AsyncRefreshCache(Generic[T]):
         """
         with self._lock:
             self._collect_completed_locked(now)
+            expired = (
+                self._last_success_monotonic is not None
+                and now - self._last_success_monotonic >= self._refresh_interval_s * 3
+            )
             return CacheSnapshot(
-                value=self._value if (
-                    self._last_error is None
-                    or self._last_success_monotonic is None
-                    or now - self._last_success_monotonic < self._refresh_interval_s * 3
-                ) else None,
+                value=None if expired else self._value,
                 is_refreshing=self._future is not None,
                 last_success_monotonic=self._last_success_monotonic,
                 last_error=self._last_error,
+                expired=expired,
             )
 
     def refresh_if_stale(self, now: float, maximum_age_s: float) -> None:

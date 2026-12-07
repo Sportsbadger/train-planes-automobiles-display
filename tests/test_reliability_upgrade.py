@@ -116,6 +116,22 @@ def test_cache_retains_good_data_then_expires_and_recovers():
     assert cache.snapshot(40).last_error is None
 
 
+def test_cache_expires_even_if_next_request_is_still_in_flight():
+    class DeferredExecutor:
+        def submit(self, fn, *args):
+            self.future = Future()
+            return self.future
+    executor = DeferredExecutor()
+    cache = AsyncRefreshCache(lambda: ["good"], 10, executor)
+    cache.refresh_if_due(0)
+    executor.future.set_result(["good"])
+    assert cache.snapshot(0).value == ["good"]
+    cache.refresh_if_due(10)
+    assert cache.snapshot(20).value == ["good"]
+    assert cache.snapshot(30).display_value is False
+    assert cache.snapshot(30).is_refreshing
+
+
 def test_position_age_preferred_and_missing_age_not_assumed_fresh():
     payload = {"aircraft": [
         {"hex": "stale", "lat": 51, "lon": 0, "seen": 1, "seen_pos": 60},
@@ -264,6 +280,14 @@ def test_legacy_json_migration_backup_and_concurrent_updates(tmp_path):
     assert trimmed.observations_after == 1
     assert trimmed.forever_after == 0
     assert path.with_suffix(".pretrim.sqlite3").exists()
+
+
+def test_unmigrated_json_dry_run_does_not_create_database(tmp_path):
+    path = tmp_path / "records.json"
+    path.write_text('{"version":1,"observations":[],"forever":{}}')
+    result = trim_adsb_record_store(path, hex_values=["test"], dry_run=True)
+    assert result.observations_before == 0
+    assert not path.with_suffix(".sqlite3").exists()
 
 
 def test_invalid_configuration_uses_safe_defaults(monkeypatch):

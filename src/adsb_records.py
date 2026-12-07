@@ -206,12 +206,15 @@ def _record_database(store_path: Path):
             distance_nm REAL, vertical_rate_fpm INTEGER)""")
         db.execute("CREATE INDEX IF NOT EXISTS observation_time ON observations(timestamp)")
         db.execute("CREATE TABLE IF NOT EXISTS forever (metric TEXT PRIMARY KEY, record TEXT NOT NULL)")
-        if db.execute("SELECT value FROM metadata WHERE key='schema'").fetchone() is None:
+        schema = db.execute("SELECT value FROM metadata WHERE key='schema'").fetchone()
+        if schema is None:
             if store_path != db_path and store_path.exists():
                 legacy = _load_store(store_path)
                 _insert_observations(db, _read_observations(legacy))
                 _save_forever(db, _read_forever_records(legacy))
             db.execute("INSERT INTO metadata VALUES ('schema', '1')")
+        elif schema["value"] != "1":
+            raise AdsbRecordStoreError("Unsupported ADS-B records database schema")
         db.commit()
         yield db
         db.commit()
@@ -326,6 +329,8 @@ def backup_adsb_record_store(store_path: Path, destination: Path) -> None:
             with _record_database(store_path) as db:
                 with closing(sqlite3.connect(temporary_path)) as target:
                     db.backup(target)
+                    if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise AdsbRecordStoreError("ADS-B records backup failed integrity check")
             temporary_path.replace(destination)
         finally:
             temporary_path.unlink(missing_ok=True)
@@ -345,6 +350,21 @@ def trim_adsb_record_store(
     hex_keys = {_normalize_match_value(value) for value in hex_values}
     label_keys = {_normalize_match_value(value) for value in labels}
     metric_keys = {_normalize_match_value(value) for value in forever_metrics}
+    def remove_forever(key, value):
+        return (_normalize_match_value(key) in metric_keys
+                or _normalize_match_value(value.aircraft_label) in label_keys
+                or _normalize_match_value(value.aircraft_hex) in hex_keys)
+
+    # Dry-running against an unmigrated JSON store must not create a database.
+    if dry_run and not _database_path(store_path).exists():
+        legacy = _load_store(store_path) if store_path != _database_path(store_path) else {}
+        observations = _read_observations(legacy)
+        forever = _read_forever_records(legacy)
+        after = sum(not _matches_trim_criteria(
+            _normalize_match_value(row.hex), _normalize_match_value(row.label), hex_keys, label_keys
+        ) for row in observations)
+        forever_after = sum(not remove_forever(key, value) for key, value in forever.items())
+        return AdsbRecordTrimResult(len(observations), after, len(forever), forever_after)
     if not dry_run:
         backup_adsb_record_store(store_path, _database_path(store_path).with_suffix(".pretrim.sqlite3"))
     with _record_database(store_path) as db:
@@ -357,9 +377,7 @@ def trim_adsb_record_store(
                 removed.append((row["rowid"],))
         forever_removed = [
             (key,) for key, value in forever.items()
-            if _normalize_match_value(key) in metric_keys
-            or _normalize_match_value(value.aircraft_label) in label_keys
-            or _normalize_match_value(value.aircraft_hex) in hex_keys
+            if remove_forever(key, value)
         ]
         if not dry_run:
             db.executemany("DELETE FROM observations WHERE rowid = ?", removed)
@@ -665,19 +683,6 @@ def _load_store(store_path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AdsbRecordStoreError("ADS-B records store must be a JSON object")
     return payload
-
-
-def _write_store(store_path: Path, payload: Mapping[str, Any]) -> None:
-    try:
-        store_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = store_path.with_suffix(f"{store_path.suffix}.tmp")
-        with temp_path.open("w", encoding="utf-8") as file_handle:
-            json.dump(payload, file_handle, ensure_ascii=False, separators=(",", ":"))
-        temp_path.replace(store_path)
-    except OSError as err:
-        raise AdsbRecordStoreError(
-            f"ADS-B records store could not be written: {store_path}"
-        ) from err
 
 
 def _read_observations(store: Mapping[str, Any]) -> list[AdsbRecordObservation]:

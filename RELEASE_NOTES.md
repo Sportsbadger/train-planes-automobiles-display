@@ -23,7 +23,7 @@ The new database appends observations, prunes the rolling week via a timestamp i
 
 ## Verification
 
-- Python 3.12 host tests cover the existing suite and new cache, SOAP, time zone, mode progression, route, SQLite migration/backup, concurrency and headless dual-display scenarios.
+- **134 Python 3.12 host tests passed**, covering the existing suite and new cache, SOAP, time zone, mode progression, route, SQLite migration/backup, concurrency and headless dual-display scenarios.
 - Synthetic local comparison: 250 refreshes of five aircraft (1,250 observations) took **1.02 s** with the former JSON implementation versus **0.08 s** with SQLite and deferred board construction on the development Mac (about 13× faster). Final store sizes were approximately 201 KB and 86 KB respectively, excluding transient SQLite journals. These are development-host results, not a measurement of actual Pi CPU, SD-card writes or OLED performance.
 - The Raspberry Pi container workflow builds both ARMv6 (Zero/Zero W) and ARM64 (Zero 2 W) images without deploying to Balena. Physical validation remains necessary for the real OLED, SPI wiring, persistent data and frame rate.
 - Common dependencies are pinned separately from hardware dependencies. Headless tests do not import GPIO or initialize real SPI. The previous upstream automatic Balena deployment workflow has been replaced with non-deploying build checks.
