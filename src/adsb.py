@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import atan2, cos, radians, sin, sqrt
-from typing import Any, Mapping, Sequence
+from heapq import nsmallest
+from math import atan2, cos, isfinite, radians, sin, sqrt
+from operator import attrgetter
+from typing import Any, Iterator, Mapping, Sequence
 
 import requests
 
@@ -58,6 +60,19 @@ class AdsbAircraft:
         if self.registration:
             return self.registration
         return self.hex.upper()
+
+
+@dataclass(slots=True)
+class _AircraftCandidate:
+    """Only the fields needed to filter and rank an aircraft."""
+
+    item: Mapping[str, Any]
+    hex: str
+    latitude: float
+    longitude: float
+    distance_nm: float
+    altitude_ft: int | None
+    seen_seconds: float
 
 
 class AdsbDataError(ValueError):
@@ -264,20 +279,16 @@ def parse_aircraft(
     if not isinstance(aircraft_items, list):
         raise AdsbDataError("ADS-B response must contain an aircraft list")
 
-    aircraft = [
-        parsed
-        for item in aircraft_items
-        if isinstance(item, Mapping)
-        for parsed in [_parse_aircraft_item(item, home_lat, home_lon)]
-        if parsed is not None
-    ]
-
-    filtered = [
-        item
-        for item in aircraft
-        if _passes_filters(item, max_age_s, max_distance_nm, min_altitude_ft)
-    ]
-    return sorted(filtered, key=lambda item: item.distance_nm)[:limit]
+    candidates = _aircraft_candidates(
+        aircraft_items, home_lat, home_lon, max_age_s, max_distance_nm, min_altitude_ft,
+    )
+    by_distance = attrgetter("distance_nm")
+    if limit < 0:
+        # Retain the slice semantics for direct callers with a negative limit.
+        nearest = sorted(candidates, key=by_distance)[:limit]
+    else:
+        nearest = nsmallest(limit, candidates, key=by_distance)
+    return [_build_aircraft(candidate, home_lat, home_lon) for candidate in nearest]
 
 
 def select_featured_aircraft_index(
@@ -745,38 +756,53 @@ def _normalize_callsign(callsign: str) -> str:
     return "".join(callsign.upper().split())
 
 
-def _parse_aircraft_item(
-    item: Mapping[str, Any],
+def _aircraft_candidates(
+    items: Sequence[Any],
     home_lat: float,
     home_lon: float,
-) -> AdsbAircraft | None:
-    lat = _optional_float(item.get("lat"))
-    lon = _optional_float(item.get("lon"))
-    if lat is None or lon is None:
-        return None
+    max_age_s: float,
+    max_distance_nm: float | None,
+    min_altitude_ft: int | None,
+) -> Iterator[_AircraftCandidate]:
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
 
-    hex_value = _clean_text(item.get("hex"))
-    if not hex_value:
-        return None
+        # Prefer position age, falling back to message age for older feeds.
+        position_age = _optional_float(item.get("seen_pos"))
+        if position_age is None:
+            position_age = _optional_float(item.get("seen"))
+        if position_age is None or not isfinite(position_age) or position_age > max_age_s:
+            continue
 
-    # Prefer position age, falling back to message age for older readsb feeds.
-    position_age = _optional_float(item.get("seen_pos"))
-    if position_age is None:
-        position_age = _optional_float(item.get("seen"))
-    if position_age is None:
-        return None
+        lat = _optional_float(item.get("lat"))
+        lon = _optional_float(item.get("lon"))
+        hex_value = _clean_text(item.get("hex"))
+        if not hex_value or lat is None or lon is None or not isfinite(lat) or not isfinite(lon):
+            continue
 
-    distance_nm = distance_between_nm(home_lat, home_lon, lat, lon)
-    bearing_deg = bearing_between_deg(home_lat, home_lon, lat, lon)
+        altitude = _parse_altitude(item.get("alt_baro", item.get("alt_geom")))
+        if min_altitude_ft is not None and (altitude is None or altitude < min_altitude_ft):
+            continue
+
+        distance = distance_between_nm(home_lat, home_lon, lat, lon)
+        if max_distance_nm is not None and distance > max_distance_nm:
+            continue
+
+        yield _AircraftCandidate(item, hex_value, lat, lon, distance, altitude, position_age)
+
+
+def _build_aircraft(candidate: _AircraftCandidate, home_lat: float, home_lon: float) -> AdsbAircraft:
+    item = candidate.item
 
     return AdsbAircraft(
-        hex=hex_value,
+        hex=candidate.hex,
         flight=_clean_text(item.get("flight")),
-        latitude=lat,
-        longitude=lon,
-        distance_nm=distance_nm,
-        bearing_deg=bearing_deg,
-        altitude_ft=_parse_altitude(item.get("alt_baro", item.get("alt_geom"))),
+        latitude=candidate.latitude,
+        longitude=candidate.longitude,
+        distance_nm=candidate.distance_nm,
+        bearing_deg=bearing_between_deg(home_lat, home_lon, candidate.latitude, candidate.longitude),
+        altitude_ft=candidate.altitude_ft,
         ground_speed_kt=_optional_int(item.get("gs")),
         true_air_speed_kt=_optional_int(item.get("tas")),
         mach=_optional_float(item.get("mach")),
@@ -786,25 +812,8 @@ def _parse_aircraft_item(
         aircraft_type=_clean_text(item.get("t")),
         registration=_clean_text(item.get("r")),
         description=_clean_text(item.get("desc")),
-        seen_seconds=position_age,
+        seen_seconds=candidate.seen_seconds,
     )
-
-
-def _passes_filters(
-    aircraft: AdsbAircraft,
-    max_age_s: float,
-    max_distance_nm: float | None,
-    min_altitude_ft: int | None,
-) -> bool:
-    if aircraft.seen_seconds > max_age_s:
-        return False
-    if max_distance_nm is not None and aircraft.distance_nm > max_distance_nm:
-        return False
-    if min_altitude_ft is None:
-        return True
-    if aircraft.altitude_ft is None:
-        return False
-    return aircraft.altitude_ft >= min_altitude_ft
 
 
 def distance_between_nm(
