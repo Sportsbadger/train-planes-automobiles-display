@@ -30,7 +30,7 @@ These environment variables are specified using the [balenaCloud dashboard](http
 | `showDepartureNumbers` | `True` (adds 1st / 2nd / 3rd as per UK train departures)
 | `firstDepartureBold` | `False` (makes the first departure use either the bold or normal font)
 | `loopDepartureCount` | `10` (number of upcoming departures, after the first, to loop through on the lower two rows)
-| `loopDepartureInterval` | `10` (seconds between rotating the lower two rows to the next pair of departures)
+| `loopDepartureInterval` | `10` (seconds between pairs of train departures. ADS-B, Watchlist and Statistics can use a shorter interval to fit their lower rows alongside the detail scroll.)
 | `lastLineText` | `****Last Line****` (end-of-list marker shown centered in ADS-B and Plane-Alert lower rows)
 | `targetFPS` | `20` (Frame rate regulator FPS target; 0 disables the regulator, which will increase FPS on constrained CPU, but will run the CPU hot at 100%.)
 | `scrollSpeed` | `50` (Pixels per second for text scrolling and train-row transitions; independent of `targetFPS` and board model. Try `30` for a slower, readable display. Values are clamped to 1–200; blank, invalid or non-finite values use 50.) |
@@ -39,7 +39,7 @@ These environment variables are specified using the [balenaCloud dashboard](http
 
 ### Scroll speed on different Raspberry Pi models
 
-`scrollSpeed` controls motion using elapsed monotonic time. It applies to the train calling-at row, rotating train departure rows, ADS-B details, aircraft records, and Plane-Alert details. The default (50 pixels/second) preserves the old nominal 50-Hz scroll rate; for a Zero 2 W try `30`, then adjust to taste. Leave `targetFPS` at 70 initially, or reduce it to lower CPU use if needed: lower frame rates can make motion less smooth, but no longer deliberately slow it down. Train rows continue to rotate at `loopDepartureInterval` unless the selected speed requires more time to finish their transition. The two-scroll aircraft/Plane-Alert and one-scroll statistics protocols remain in place.
+`scrollSpeed` controls the horizontal text and vertical transitions in the lower two rows. The default is 50 pixels per second. Try `30` for a slower scroll. Train rows rotate at `loopDepartureInterval` unless the speed requires more time to finish the transition. ADS-B and Watchlist rotate through the remaining entries in the configured display list. Statistics rotates through the metrics for the current period. Before advancing, these modes show every lower pair and complete their existing horizontal passes (two for aircraft and Watchlist, one per Statistics period).
 
 The hardware can remain unchanged in application configuration: Balena manages the target board type. No Pi model selector is needed for animation speed.
 

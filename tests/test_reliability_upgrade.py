@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from adsb import AdsbRoute, parse_aircraft
 from adsb_records import (
-    AdsbRecordBoard, backup_adsb_record_store, load_adsb_record_boards,
+    AdsbMetricRecord, AdsbRecordBoard, backup_adsb_record_store, load_adsb_record_boards,
     trim_adsb_record_store, update_adsb_record_store,
 )
 from bitmap_cache import BitmapTextCache
@@ -352,6 +352,65 @@ def test_all_modes_render_headless_on_two_screens(monkeypatch, mode, smooth_hori
     monkeypatch.setattr(main, "draw_cached_mode", track)
     main.main(max_frames=10)
     assert mode in calls
+
+
+@pytest.mark.parametrize("mode", ["adsb", "plane-alert", "adsb-records"])
+def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode):
+    import main
+
+    monkeypatch.setenv("adsbDisplayCount", "5")
+    monkeypatch.setenv("planeAlertDisplayCount", "5")
+    monkeypatch.setenv("scrollSpeed", "24")
+    monkeypatch.setenv("loopDepartureInterval", "2")
+    monkeypatch.setattr(main, "config", loadConfig(), raising=False)
+    main.config["adsb"].update(nextLeftTemplate="Aircraft {position}", nextRightTemplate="")
+    main.config["planeAlert"].update(nextLeftTemplate="Alert {position}", nextRightTemplate="")
+    font = main.makeFont("Dot Matrix Regular.ttf", 10)
+    monkeypatch.setattr(main, "font", font, raising=False)
+    monkeypatch.setattr(main, "fontBold", font, raising=False)
+
+    if mode == "adsb":
+        value = parse_aircraft({"aircraft": [
+            {"hex": f"{i:06x}", "lat": 51, "lon": i / 100, "seen": 1}
+            for i in range(5)
+        ]}, 51, 0, 30, None, None, 5)
+    elif mode == "plane-alert":
+        value = parse_plane_alerts([
+            {"hex": f"{i:06x}", "timestamp": f"2026-07-01T12:0{i}:00Z"}
+            for i in range(5)
+        ], None, 5)
+    else:
+        metrics = [
+            AdsbMetricRecord(f"metric{i}", f"Record {i}", i, "ft", f"TEST{i}", "A320", 0)
+            for i in range(5)
+        ]
+        value = [AdsbRecordBoard("day", "Last 24 Hours", 5, metrics)]
+        assert main.mode_entry_count(mode, value, main.config) == 1
+
+    device = main.ssd1322(main.noop(), width=256, height=64)
+    view, _, completion = main.draw_cached_mode(device, None, 256, 64, mode, value, 0, 0, None)
+    lower = next(widget for widget, xy in view._hotspots if xy == (0, 24))
+
+    def sample(now):
+        frame = Image.new("L", lower.size)
+        monkeypatch.setattr(main, "render_frame_time", now)
+        lower.paste_into(frame, (0, 0))
+        return frame
+
+    for _ in range(completion.required_cycles):
+        completion.mark_cycle_complete()
+    first = sample(0.0)
+    midway = sample(1.5)
+    second = sample(2.0)
+    assert first.tobytes() != second.tobytes()
+    assert midway.crop((0, 0, 256, 12)).tobytes() == first.crop((0, 12, 256, 24)).tobytes()
+    assert midway.crop((0, 12, 256, 24)).tobytes() == second.crop((0, 0, 256, 12)).tobytes()
+    final = sample(4.0)
+    assert final.crop((0, 0, 256, 12)).getbbox()
+    assert final.crop((0, 12, 256, 24)).getbbox() is None
+    assert not completion.entry_complete
+    assert sample(6.0).tobytes() == final.tobytes()
+    assert completion.entry_complete
 
 
 def test_cycle_mode_rotates_after_completed_entries_not_estimate(monkeypatch):

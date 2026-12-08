@@ -140,19 +140,28 @@ def departure_loop_frame(
     slide_s = block_height / speed
     period_s = max(interval_s, slide_s)
     elapsed = max(0.0, elapsed_s)
-    page = int(elapsed // period_s) % page_count
-    within = elapsed % period_s
+    page_number, within = divmod(elapsed, period_s)
+    if elapsed >= (page_number + 1) * period_s:
+        # A clock advancing by a fractional period can round onto this boundary.
+        page_number += 1
+        within = 0.0
+    page = int(page_number) % page_count
     offset = int(max(0.0, within - (period_s - slide_s)) * speed)
     return page * 2, ((page + 1) % page_count) * 2, min(block_height, offset)
 
 
 @dataclass
 class ScrollCompletion:
-    """Tracks render-driven completion of repeated scroll cycles."""
+    """Tracks the detail scroll and any lower pages for one featured entry."""
 
     required_cycles: int = SCROLL_REQUIRED_CYCLES
     completed_cycles: int = 0
     complete: bool = False
+    lower_rows_pending: bool = False
+
+    @property
+    def entry_complete(self) -> bool:
+        return self.complete and not self.lower_rows_pending
 
     def __post_init__(self) -> None:
         """Normalize the required cycle count after initialization."""

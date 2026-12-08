@@ -1,3 +1,7 @@
+# Release 0.7.6 — scrolling summary rows
+
+- The lower two rows slide through upcoming aircraft in ADS-B and Watchlist, and through each period's records in Statistics. The display shows at least one full pass through the lower rows before advancing the featured entry or statistics period.
+
 # Release 0.7.5 — horizontal scroll pacing trial
 
 - Set `smoothHorizontalScroll=True` per device to limit horizontal text to one pixel per rendered update. The configured `scrollSpeed` remains the speed ceiling. Slow frames extend the scroll instead of making the text jump to catch up.
