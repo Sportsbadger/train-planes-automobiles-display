@@ -18,7 +18,7 @@ from adsb_records import (
 )
 from bitmap_cache import BitmapTextCache
 from config import loadConfig
-from display_runtime import ModeMetadataCache, TrainPageClock, cycle_finished, deduplicate_display
+from display_runtime import DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished, deduplicate_display
 from plane_alert import PlaneAlertHistoryCache, parse_plane_alerts
 from route_cache import RouteCache
 from refresh_cache import AsyncRefreshCache
@@ -256,6 +256,24 @@ def test_unchanged_frames_are_not_sent_until_periodic_resend():
     assert device.calls == 3
 
 
+def test_display_timing_reports_moving_output_gaps_but_ignores_pauses(capsys):
+    from scroll_sync import ScrollGeometry, ScrollMotion
+
+    timing = DisplayTiming(target_fps=30, scroll_speed=30)
+    motion = ScrollMotion(ScrollGeometry(width=100, height=10, speed=30))
+    timing.frame("adsb", 1)
+    timing.scroll_sample(motion, (-1, 0))
+    timing.transferred(1, 1.010)
+    timing.scroll_sample(motion, (-4, 0))
+    timing.transferred(1.090, 1.100)
+    timing.scroll_sample(motion, (0, 0))
+    timing.transferred(3, 3.010)
+
+    report = capsys.readouterr().out
+    assert report.count("OLED scroll gap") == 1
+    assert "mode=adsb t=1.100 gap_ms=90.0 output_ms=10.0" in report
+
+
 def test_legacy_json_migration_backup_and_concurrent_updates(tmp_path):
     path = tmp_path / "records.json"
     legacy = {"version": 1, "observations": [
@@ -385,3 +403,58 @@ def test_cycle_mode_rotates_after_completed_entries_not_estimate(monkeypatch):
     assert visits[first_adsb:first_adsb + 3] == [("adsb", 0), ("adsb", 1), ("adsb", 2)]
     assert visits[first_adsb + 3][0] == "adsb-records"
     assert ("plane-alert", 0) in visits
+
+
+def test_prefetch_uses_displayed_snapshot_and_stops_estimating_after_request(monkeypatch):
+    import main
+    from scroll_sync import ScrollCompletion
+
+    for key, value in {
+        "headless": "True", "dualScreen": "False", "targetFPS": "0",
+        "transportModes": "adsb,train", "transportModeCycleCount": "1",
+        "adsbRefreshTime": "1", "scrollSpeed": "30", "screenBlankHours": "",
+        "debug": "False", "performanceTiming": "False",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            self.now += 0.1
+            return self.now
+
+    class View:
+        def refresh(self):
+            pass
+
+    refreshed = []
+
+    def load_aircraft(*_):
+        latest = [f"snapshot-{len(refreshed)}"]
+        refreshed.append(latest)
+        return latest
+
+    estimates = []
+    prefetches = []
+
+    def estimate(mode, value, config):
+        estimates.append((value, len(prefetches)))
+        return 5
+
+    monkeypatch.setattr(main, "time", Clock())
+    monkeypatch.setattr(main, "ThreadPoolExecutor", ImmediateExecutor)
+    monkeypatch.setattr(main, "loadData", lambda *_: (False, False, "Test"))
+    monkeypatch.setattr(main, "loadAdsbData", load_aircraft)
+    monkeypatch.setattr(main, "drawStartup", lambda *args, **kwargs: View())
+    monkeypatch.setattr(main, "draw_cached_mode", lambda *_: (View(), None, ScrollCompletion()))
+    monkeypatch.setattr(main, "PREFETCH_LEAD_TIME_S", 0.0)
+    monkeypatch.setattr(main, "active_mode_limit_s", estimate)
+    monkeypatch.setattr(main, "prefetch_modes_for_next_cycle", lambda *args: prefetches.append(args))
+
+    main.main(max_frames=40)
+
+    assert len(refreshed) > 2
+    assert len(prefetches) == 1
+    assert len(estimates) > 1
+    assert all(value is refreshed[0] and request_count == 0 for value, request_count in estimates)

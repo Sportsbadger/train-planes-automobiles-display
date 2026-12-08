@@ -156,6 +156,8 @@ def loadConfig():
     data["scrollSpeed"] = parse_scroll_speed(os.getenv("scrollSpeed"))
     data["refreshTime"] = _env_int("refreshTime", 120, 1)
     data["fpsTime"] = _env_int("fpsTime", 10, 1)
+    data["performanceTiming"] = _env_bool("performanceTiming")
+    data["fastOledPacking"] = _env_bool("fastOledPacking")
     data["screenRotation"] = _env_int("screenRotation", 2, 0, 3)
     data["screenBlankHours"] = os.getenv("screenBlankHours") or ""
     data["headless"] = False

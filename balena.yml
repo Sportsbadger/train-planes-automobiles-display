@@ -76,6 +76,8 @@ data:
     - targetFPS: 70
     - scrollSpeed: 50
     - fpsTime: 10
+    - performanceTiming: False
+    - fastOledPacking: False
     - debug: False
     - adsbEnabled: False
     - adsbRecordsStorePath: /data/adsb-records.json
@@ -91,5 +93,5 @@ data:
     - planeAlertRefreshTime: 30
     - planeAlertDisplayCount: 30
     - planeAlertTimeOffset: 0
-version: 0.7.0
+version: 0.7.2
 

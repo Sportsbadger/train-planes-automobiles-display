@@ -24,6 +24,8 @@ These environment variables are specified using the [balenaCloud dashboard](http
 | `screen2Platform` | `2` (sets the platform you want to have displayed on the second display)
 | `individualStationDepartureTime` | `False` (Displays the estimated or scheduled time of the service at each leg of a journey)
 | `fpsTime` | `10` (adjusts how often the effective FPS is displayed)
+| `performanceTiming` | `False` (set `True` on an individual device to log refresh and view-build timings, render-loop stalls and OLED gaps during horizontal motion on the primary display)
+| `fastOledPacking` | `False` (set `True` on an individual device to convert monochrome pixels in batches before sending them to the SSD1322. Frame regions, SPI settings and scroll speed are the same.)
 | `headless` | `True` (outputs to noop serial device rather than serial port; useful for running on a development machine)
 | `showDepartureNumbers` | `True` (adds 1st / 2nd / 3rd as per UK train departures)
 | `firstDepartureBold` | `False` (makes the first departure use either the bold or normal font)
@@ -39,6 +41,8 @@ These environment variables are specified using the [balenaCloud dashboard](http
 `scrollSpeed` controls motion using elapsed monotonic time. It applies to the train calling-at row, rotating train departure rows, ADS-B details, aircraft records, and Plane-Alert details. The default (50 pixels/second) preserves the old nominal 50-Hz scroll rate; for a Zero 2 W try `30`, then adjust to taste. Leave `targetFPS` at 70 initially, or reduce it to lower CPU use if needed: lower frame rates can make motion less smooth, but no longer deliberately slow it down. Train rows continue to rotate at `loopDepartureInterval` unless the selected speed requires more time to finish their transition. The two-scroll aircraft/Plane-Alert and one-scroll statistics protocols remain in place.
 
 The hardware can remain unchanged in application configuration: Balena manages the target board type. No Pi model selector is needed for animation speed.
+
+For a scroll trial, compare `[timing]` lines at the same `targetFPS` and `scrollSpeed` on the same device. `t=` is elapsed system time in seconds on a shared monotonic clock. For refreshes and view builds it marks the start; for a gap it marks the end. Use `duration_ms` to find work that overlaps a gap. Overlap identifies a candidate for further testing because waits for HTTP or storage can occur alongside normal rendering. The OLED output timing includes driver processing and SPI calls. Gap messages for each event type are limited to one per second.
 
 ## ADS-B aircraft mode (optional)
 

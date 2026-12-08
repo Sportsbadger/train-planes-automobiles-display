@@ -4,6 +4,7 @@ from typing import Any
 
 from adsb import AdsbDataError, fetch_aircraft_json, parse_aircraft
 from adsb_records import AdsbRecordBoard, AdsbRecordStoreError, filter_record_boards, load_adsb_record_boards, update_adsb_record_store
+from display_runtime import log_operation_timing
 from plane_alert import fetch_plane_alert_json, parse_plane_alerts
 from trains import loadDeparturesForStation
 from open import isRun
@@ -43,32 +44,35 @@ def loadPlaneAlertData(planeAlertConfig: dict[str, Any], history_cache=None):
     )
 
 
-def loadAdsbData(adsbConfig, route_cache=None, http=None):
+def loadAdsbData(adsbConfig, route_cache=None, http=None, timing=False):
     if not adsbConfig["enabled"]:
         return False
     if adsbConfig["homeLat"] is None or adsbConfig["homeLon"] is None:
         raise AdsbDataError("Please configure adsbHomeLat and adsbHomeLon")
-    payload = fetch_aircraft_json(
-        adsbConfig["sourceUrl"],
-        float(adsbConfig["fetchTimeout"]),
-        adsbConfig["userAgent"],
-        http=http,
-    )
-    aircraft = parse_aircraft(
-        payload,
-        float(adsbConfig["homeLat"]),
-        float(adsbConfig["homeLon"]),
-        float(adsbConfig["maxAgeSeconds"]),
-        adsbConfig["maxDistanceNm"],
-        adsbConfig["minAltitudeFt"],
-        int(adsbConfig["displayCount"]),
-    )
+    with log_operation_timing("adsb.fetch_and_decode", timing):
+        payload = fetch_aircraft_json(
+            adsbConfig["sourceUrl"],
+            float(adsbConfig["fetchTimeout"]),
+            adsbConfig["userAgent"],
+            http=http,
+        )
+    with log_operation_timing("adsb.parse", timing):
+        aircraft = parse_aircraft(
+            payload,
+            float(adsbConfig["homeLat"]),
+            float(adsbConfig["homeLon"]),
+            float(adsbConfig["maxAgeSeconds"]),
+            adsbConfig["maxDistanceNm"],
+            adsbConfig["minAltitudeFt"],
+            int(adsbConfig["displayCount"]),
+        )
     if adsbConfig["routeLookupEnabled"] and aircraft and route_cache is not None:
         aircraft = route_cache.apply(aircraft, adsbConfig)
     try:
-        update_adsb_record_store(
-            Path(adsbConfig["recordsStorePath"]), aircraft, build_boards=False,
-        )
+        with log_operation_timing("adsb.sqlite_write", timing):
+            update_adsb_record_store(
+                Path(adsbConfig["recordsStorePath"]), aircraft, build_boards=False,
+            )
     except AdsbRecordStoreError as err:
         print(f"Warning: Failed to update ADS-B records ({type(err).__name__})")
     return aircraft

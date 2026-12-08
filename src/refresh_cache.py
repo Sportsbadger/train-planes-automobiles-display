@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from threading import Lock
 from typing import Callable, Generic, TypeVar
 
+from display_runtime import log_operation_timing
+
 T = TypeVar("T")
 
 
@@ -41,6 +43,7 @@ class AsyncRefreshCache(Generic[T]):
         executor: ThreadPoolExecutor,
         *,
         name: str = "source",
+        timing: bool = False,
     ) -> None:
         """Create an async refresh cache.
 
@@ -48,11 +51,17 @@ class AsyncRefreshCache(Generic[T]):
             loader: Callable that fetches and parses one data source.
             refresh_interval_s: Minimum seconds between refresh attempts.
             executor: Shared executor for background network work.
+            name: Source name used in log messages.
+            timing: Log time spent inside the refresh worker.
         """
         if refresh_interval_s <= 0:
             raise ValueError("refresh_interval_s must be greater than zero")
 
-        self._loader = loader
+        def timed_load():
+            with log_operation_timing(f"{name}.refresh", True):
+                return loader()
+
+        self._loader = timed_load if timing else loader
         self._refresh_interval_s = refresh_interval_s
         self._executor = executor
         self._name = name

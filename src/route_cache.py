@@ -6,10 +6,11 @@ from time import monotonic
 import requests
 
 from adsb import fetch_route_lookup_json, parse_route_lookup
+from display_runtime import log_operation_timing
 
 
 class RouteCache:
-    def __init__(self, executor: Executor, ttl_s: float = 300, max_entries: int = 256):
+    def __init__(self, executor: Executor, ttl_s: float = 300, max_entries: int = 256, *, timing=False):
         self.executor = executor
         self.ttl_s = ttl_s
         self.max_entries = max_entries
@@ -17,6 +18,7 @@ class RouteCache:
         self.future: Future | None = None
         self.lock = Lock()
         self.http = requests.Session()
+        self.timing = timing
 
     def apply(self, aircraft, config, now=None):
         now = monotonic() if now is None else now
@@ -50,11 +52,12 @@ class RouteCache:
             return result
 
     def _lookup(self, missing, config):
-        payload = fetch_route_lookup_json(
-            config["routeApiUrl"], [item for _, _, item in missing],
-            float(config["routeFetchTimeout"]), config["userAgent"],
-            http=self.http,
-        )
-        return [(key, callsign) for key, callsign, _ in missing], parse_route_lookup(
-            payload, config["routeDisplay"]
-        )
+        with log_operation_timing("adsb.route_lookup", self.timing):
+            payload = fetch_route_lookup_json(
+                config["routeApiUrl"], [item for _, _, item in missing],
+                float(config["routeFetchTimeout"]), config["userAgent"],
+                http=self.http,
+            )
+            return [(key, callsign) for key, callsign, _ in missing], parse_route_lookup(
+                payload, config["routeDisplay"]
+            )
