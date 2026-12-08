@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 
 SCROLL_REQUIRED_CYCLES = 2
@@ -50,7 +50,7 @@ class ScrollGeometry:
 
 @dataclass
 class ScrollMotion:
-    """Render-driven cycle completion with real-time pixel movement.
+    """Render-driven cycle completion with optional horizontal frame pacing.
 
     Each new cycle starts when the preceding one has actually been rendered
     through its exit. A long render stall cannot count unseen cycles.
@@ -59,6 +59,19 @@ class ScrollMotion:
     geometry: ScrollGeometry
     completion: ScrollCompletion | None = None
     started_at: float | None = None
+    smooth_horizontal: bool = False
+    _last_horizontal_sample: float | None = field(default=None, init=False)
+    _horizontal_pixels: int = field(default=0, init=False)
+    _pixel_credit: float = field(default=0.0, init=False)
+    _exited_at: float | None = field(default=None, init=False)
+
+    def reading_pause_until(self, now: float) -> float:
+        """Return the deadline of the stationary pause before text slides."""
+        if self.started_at is None or (self.completion is not None and self.completion.complete):
+            return 0.0
+        pause_start = self.started_at + self.geometry.height / self.geometry.speed
+        pause_end = pause_start + self.geometry.initial_pause_s
+        return pause_end if pause_start <= now < pause_end else 0.0
 
     def sample(self, now: float) -> tuple[int, int] | None:
         if self.completion is not None and self.completion.complete:
@@ -66,14 +79,47 @@ class ScrollMotion:
         if self.started_at is None:
             self.started_at = now
         elapsed = max(0.0, now - self.started_at)
+        if self.smooth_horizontal:
+            slide_start = (
+                self.started_at + self.geometry.height / self.geometry.speed + self.geometry.initial_pause_s
+            )
+            if now >= slide_start:
+                return self._sample_horizontal(now, slide_start)
+            return self.geometry.position(elapsed)
         if elapsed >= self.geometry.duration_s:
-            if self.completion is not None:
-                self.completion.mark_cycle_complete()
-                if self.completion.complete:
-                    return None
-            self.started_at = now
-            elapsed = 0.0
+            return self._finish_cycle(now)
         return self.geometry.position(elapsed)
+
+    def _sample_horizontal(self, now: float, slide_start: float) -> tuple[int, int] | None:
+        if self._exited_at is not None:
+            if now >= self._exited_at + self.geometry.exit_pause_s:
+                return self._finish_cycle(now)
+            return -self.geometry.width, 0
+
+        previous = self._last_horizontal_sample
+        if previous is None:
+            previous = slide_start
+        self._last_horizontal_sample = max(previous, now)
+        # Keep fractional progress at high frame rates and discard time lost to stalls.
+        self._pixel_credit += min(1.0, (self._last_horizontal_sample - previous) * self.geometry.speed)
+        if self._pixel_credit >= 1.0 and self._horizontal_pixels < self.geometry.width:
+            self._pixel_credit -= 1.0
+            self._horizontal_pixels += 1
+        if self._horizontal_pixels == self.geometry.width:
+            self._exited_at = now
+        return -self._horizontal_pixels, 0
+
+    def _finish_cycle(self, now: float) -> tuple[int, int] | None:
+        if self.completion is not None:
+            self.completion.mark_cycle_complete()
+            if self.completion.complete:
+                return None
+        self.started_at = now
+        self._last_horizontal_sample = None
+        self._horizontal_pixels = 0
+        self._pixel_credit = 0.0
+        self._exited_at = None
+        return self.geometry.position(0.0)
 
 
 def departure_loop_frame(

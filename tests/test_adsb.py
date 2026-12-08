@@ -475,6 +475,46 @@ def test_parse_aircraft_applies_distance_altitude_and_limit_filters():
     assert result[0].hex == "keep1"
 
 
+def test_parse_aircraft_ranks_before_building_details(monkeypatch):
+    import adsb
+
+    distances, bearings = [], []
+    original_distance = adsb.distance_between_nm
+    original_bearing = adsb.bearing_between_deg
+
+    def track_distance(home_lat, home_lon, lat, lon):
+        distances.append(lon)
+        return original_distance(home_lat, home_lon, lat, lon)
+
+    def track_bearing(home_lat, home_lon, lat, lon):
+        bearings.append(lon)
+        return original_bearing(home_lat, home_lon, lat, lon)
+
+    monkeypatch.setattr(adsb, "distance_between_nm", track_distance)
+    monkeypatch.setattr(adsb, "bearing_between_deg", track_bearing)
+    fresh = {"lat": 51.5, "seen": 1, "alt_geom": 5000}
+    payload = {"aircraft": [
+        dict(fresh, hex="stale", lon=-0.101, seen_pos=31),
+        dict(fresh, hex="invalid-lat", lat="NaN", lon=-0.102),
+        dict(fresh, hex="invalid-age", lon=-0.103, seen_pos="Infinity"),
+        dict(fresh, hex="too-low", lon=-0.104, alt_baro="ground"),
+        dict(fresh, hex="further", lon=-0.151),
+        dict(fresh, hex="keep-first", lon=-0.110, seen_pos=2, flight=" TEST ", gs=100),
+        dict(fresh, hex="tied-second", lon=-0.110),
+        dict(fresh, hex="outside-radius", lon=-0.9),
+    ]}
+
+    result = parse_aircraft(payload, 51.5, -0.1, 30, 10, 4000, 1)
+
+    assert distances == [-0.151, -0.110, -0.110, -0.9]
+    assert bearings == [-0.110]
+    assert [(item.hex, item.flight, item.altitude_ft, item.seen_seconds, item.ground_speed_kt)
+            for item in result] == [("keep-first", "TEST", 5000, 2, 100)]
+    assert [item.hex for item in parse_aircraft(payload, 51.5, -0.1, 30, 10, 4000, 2)] == [
+        "keep-first", "tied-second",
+    ]
+
+
 def test_parse_aircraft_rejects_payload_without_aircraft_list():
     with pytest.raises(AdsbDataError, match="aircraft list"):
         parse_aircraft(

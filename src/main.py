@@ -1,4 +1,5 @@
 import os
+import signal
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +38,7 @@ from departure_loop import (
     ordinal,
 )
 from transport_modes import (
+    MINIMUM_INTERMISSION_DURATION_S,
     TRANSITION_IMAGE_NAMES,
     TransitionState,
     build_mode_state,
@@ -56,6 +58,7 @@ from display_runtime import (
 )
 from route_cache import RouteCache
 from data_sources import loadData, loadAdsbData, loadAdsbRecordsData, loadPlaneAlertData
+from record_writer import AdsbRecordWriter
 from oled import FastSSD1322
 from scroll_sync import (
     SCROLL_REQUIRED_CYCLES,
@@ -294,15 +297,19 @@ def renderStations(
     initial_pause_s=TRAIN_SCROLL_PAUSE_S,
     completion: ScrollCompletion | None = None,
     timing: DisplayTiming | None = None,
+    pause_device=None,
 ):
     txt_width, txt_height, bitmap = cachedBitmapText(stations, font)
     motion = ScrollMotion(
         ScrollGeometry(txt_width, txt_height, config["scrollSpeed"], initial_pause_s),
         completion,
+        smooth_horizontal=config["smoothHorizontalScroll"],
     )
 
     def drawText(draw, *_):
         position = motion.sample(render_frame_time)
+        if pause_device is not None:
+            pause_device.record_pause_until = motion.reading_pause_until(render_frame_time)
         if timing is not None:
             timing.scroll_sample(motion, position)
         if position is not None:
@@ -492,12 +499,13 @@ def drawDebugScreen(device, width, height, screen="1", showTime=False):
 
 
 
-def drawBlankSignage(device, width, height, departureStation):
+def drawBlankSignage(device, width, height, departureStation, *, clear_on_build=True):
 
     welcomeSize = int(fontBold.getlength("Welcome to"))
     stationSize = int(fontBold.getlength(departureStation))
 
-    device.clear()
+    if clear_on_build:
+        device.clear()
 
     virtualViewport = viewport(device, width=width, height=height)
 
@@ -581,7 +589,7 @@ def platform_filter(departureData, platformNumber, station):
     return platformData
 
 
-def drawSignage(device, width, height, data):
+def drawSignage(device, width, height, data, *, clear_on_build=True):
 
     virtualViewport = viewport(device, width=width, height=height)
 
@@ -601,7 +609,8 @@ def drawSignage(device, width, height, data):
     pw = int(font.getlength(platform))
 
     if len(departures) == 0:
-        noTrains = drawBlankSignage(device, width=width, height=height, departureStation=departureStation)
+        noTrains = drawBlankSignage(device, width=width, height=height,
+                                    departureStation=departureStation, clear_on_build=clear_on_build)
         return noTrains
 
     firstFont = font
@@ -833,6 +842,7 @@ def drawAdsbSignage(
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
             timing=getattr(device, "scroll_timing", None),
+            pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
         interval=loop_frame_interval,
     )
@@ -981,6 +991,7 @@ def drawAdsbRecordsSignage(
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
             timing=getattr(device, "scroll_timing", None),
+            pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
         interval=loop_frame_interval,
     )
@@ -1130,6 +1141,7 @@ def drawPlaneAlertSignage(
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
             timing=getattr(device, "scroll_timing", None),
+            pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
         interval=loop_frame_interval,
     )
@@ -1298,6 +1310,8 @@ def draw_cached_train_signage(
     width: int,
     height: int,
     train_data: Any,
+    *,
+    clear_on_build: bool = True,
 ) -> tuple[Any, Any]:
     """Build train viewports from cached train data without network I/O."""
     if train_data is None or train_data is False:
@@ -1307,6 +1321,7 @@ def draw_cached_train_signage(
             width=width,
             height=height,
             departureStation=message,
+            clear_on_build=clear_on_build,
         )
         secondary = None
         if config['dualScreen']:
@@ -1315,6 +1330,7 @@ def draw_cached_train_signage(
                 width=width,
                 height=height,
                 departureStation=message,
+                clear_on_build=clear_on_build,
             )
         return primary, secondary
 
@@ -1324,6 +1340,7 @@ def draw_cached_train_signage(
             width=width,
             height=height,
             departureStation=train_data[2],
+            clear_on_build=clear_on_build,
         )
         secondary = None
         if config['dualScreen']:
@@ -1332,6 +1349,7 @@ def draw_cached_train_signage(
                 width=width,
                 height=height,
                 departureStation=train_data[2],
+                clear_on_build=clear_on_build,
             )
         return primary, secondary
 
@@ -1347,6 +1365,7 @@ def draw_cached_train_signage(
         width=width,
         height=height,
         data=screen_data,
+        clear_on_build=clear_on_build,
     )
     secondary = None
     if config['dualScreen']:
@@ -1360,6 +1379,7 @@ def draw_cached_train_signage(
             width=width,
             height=height,
             data=screen2_data,
+            clear_on_build=clear_on_build,
         )
     return primary, secondary
 
@@ -1387,19 +1407,21 @@ def draw_cached_mode(primary, secondary, width, height, mode, value, entry_index
     return first, second, completion
 
 
-def main(max_frames: int | None = None):
+def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | None = None):
     """Run the display. A finite frame count supports the hardware-free harness."""
     global config, font, fontBold, fontBoldTall, fontBoldLarge, render_frame_time, train_loop_elapsed
     frames = 0
+    record_writer = None
     try:
         print('Starting Train Departure Display v' + getVersionNumber())
         config = loadConfig()
         timing_enabled = config["performanceTiming"]
         timing = DisplayTiming(config["targetFPS"], config["scrollSpeed"]) if timing_enabled else None
         display_driver = FastSSD1322 if config["fastOledPacking"] else ssd1322
-        print("Display settings: modes={}, FPS={}, scrollSpeed={}, dualScreen={}, fastOledPacking={}".format(
+        print(("Display settings: modes={}, FPS={}, scrollSpeed={}, dualScreen={}, "
+               "fastOledPacking={}, smoothHorizontalScroll={}").format(
             config["transport"]["modes"], config["targetFPS"], config["scrollSpeed"],
-            config["dualScreen"], config["fastOledPacking"]
+            config["dualScreen"], config["fastOledPacking"], config["smoothHorizontalScroll"]
         ))
         if config['headless']:
             print('Headless mode, running main loop without serial comms')
@@ -1445,8 +1467,12 @@ def main(max_frames: int | None = None):
             ),
         }
         if config["adsb"]["enabled"]:
+            record_writer = AdsbRecordWriter(Path(config["adsb"]["recordsStorePath"]), timing_enabled)
+            device.record_pause_until = 0.0
+            if config["dualScreen"]:
+                device1.record_pause_until = 0.0
             displayCaches["adsb"] = AsyncRefreshCache(
-                lambda: loadAdsbData(config["adsb"], route_cache, adsb_http, timing_enabled),
+                lambda: loadAdsbData(config["adsb"], route_cache, adsb_http, timing_enabled, record_writer),
                 float(config["adsb"]["refreshTime"]),
                 refreshExecutor,
                 name="adsb",
@@ -1478,6 +1504,14 @@ def main(max_frames: int | None = None):
             if cache_mode in displayCaches:
                 displayCaches[cache_mode].refresh_if_due(time.monotonic(), force=True)
 
+        def prepare_train_view(value):
+            with log_operation_timing("train.prepare_view", timing_enabled):
+                return value, draw_cached_train_signage(
+                    device, device1 if config["dualScreen"] else None,
+                    widgetWidth, widgetHeight, value, clear_on_build=False,
+                )
+
+        prepared_train = None
         if (config['debug'] > 1):
             # render screen and sleep for specified seconds
             virtual = drawDebugScreen(device, width=widgetWidth, height=widgetHeight)
@@ -1494,7 +1528,19 @@ def main(max_frames: int | None = None):
                 virtual1 = drawStartup(device1, width=widgetWidth, height=widgetHeight)
                 virtual1.refresh()
             if config['headless'] is not True:
-                time.sleep(5)
+                splash_until = time.monotonic() + 5
+                if record_writer is not None:
+                    record_writer.set_pause(splash_until)
+                if modeState.active_mode == "train" and not config["debug"]:
+                    while (now := time.monotonic()) < splash_until:
+                        train_data = displayCaches["train"].snapshot(now).display_value
+                        if train_data is not None and train_data is not False:
+                            prepared_train = prepare_train_view(train_data)
+                            break
+                        time.sleep(min(0.1, splash_until - now))
+                time.sleep(max(0.0, splash_until - time.monotonic()))
+                if record_writer is not None:
+                    record_writer.set_pause(0.0)
 
         timeAtStart = 0
         timeNow = time.monotonic()
@@ -1513,7 +1559,7 @@ def main(max_frames: int | None = None):
         if config['hoursPattern'].match(config['screenBlankHours']):
             blankHours = [int(x) for x in config['screenBlankHours'].split('-')]
 
-        while max_frames is None or frames < max_frames:
+        while (max_frames is None or frames < max_frames) and (should_stop is None or not should_stop()):
             frames += 1
             with regulator:
                 if len(blankHours) == 2 and isRun(blankHours[0], blankHours[1]):
@@ -1524,12 +1570,16 @@ def main(max_frames: int | None = None):
                         device.clear()
                         if config['dualScreen']:
                             device1.clear()
+                        if record_writer is not None:
+                            record_writer.set_pause(float("inf"))
                         screen_is_blank = True
                     time.sleep(10)
                 else:
                     if screen_is_blank:
                         screen_is_blank = False
                         timeAtStart = 0
+                        if record_writer is not None:
+                            record_writer.set_pause(0.0)
                     if timeNow - timeFPS >= config['fpsTime']:
                         timeFPS = time.monotonic()
                         print('Effective FPS: ' + str(round(regulator.effective_FPS(), 2)))
@@ -1546,6 +1596,13 @@ def main(max_frames: int | None = None):
                         target_snapshot = displayCaches[
                             transition_state.target_mode
                         ].snapshot(now_monotonic)
+                        train_data = target_snapshot.display_value
+                        if (
+                            transition_state.target_mode == "train" and transition_state.visible_since is not None
+                            and not config["debug"] and train_data is not None and train_data is not False
+                            and (prepared_train is None or prepared_train[0] is not train_data)
+                        ):
+                            prepared_train = prepare_train_view(train_data)
                         if transition_is_complete(
                             transition_state,
                             now_monotonic,
@@ -1639,6 +1696,7 @@ def main(max_frames: int | None = None):
                         activeScrollCompletion = None
                         syncedEntryIndex = 0
                         cycle_snapshot = None
+                        prepared_train = None
                         last_rendered_value = None
                         train_clock = TrainPageClock(mode_entry_interval_s("train", config))
                         active_snapshot = None
@@ -1717,19 +1775,30 @@ def main(max_frames: int | None = None):
                     if shouldRedraw:
                         if timing is not None:
                             timing.reset_scroll()
+                        if record_writer is not None:
+                            record_writer.set_pause(0.0)
+                            device.record_pause_until = 0.0
+                            if config["dualScreen"]:
+                                device1.record_pause_until = 0.0
                         if config["debug"] is True:
                             virtual = drawDebugScreen(device, widgetWidth, widgetHeight, showTime=True)
                             if config["dualScreen"]:
                                 virtual1 = drawDebugScreen(device1, widgetWidth, widgetHeight, screen="2", showTime=True)
                         else:
-                            fallback = displayCaches["train"].snapshot(now_monotonic).display_value
-                            with log_operation_timing(f"{modeState.active_mode}.build_view", timing_enabled):
-                                virtual, virtual1_candidate, activeScrollCompletion = draw_cached_mode(
-                                    device, device1 if config["dualScreen"] else None,
-                                    widgetWidth, widgetHeight, modeState.active_mode,
-                                    active_snapshot, syncedEntryIndex,
-                                    now_monotonic - modeState.last_switch, fallback,
-                                )
+                            if (modeState.active_mode == "train" and prepared_train is not None
+                                    and prepared_train[0] is active_snapshot):
+                                virtual, virtual1_candidate = prepared_train[1]
+                                activeScrollCompletion = None
+                            else:
+                                fallback = displayCaches["train"].snapshot(now_monotonic).display_value
+                                with log_operation_timing(f"{modeState.active_mode}.build_view", timing_enabled):
+                                    virtual, virtual1_candidate, activeScrollCompletion = draw_cached_mode(
+                                        device, device1 if config["dualScreen"] else None,
+                                        widgetWidth, widgetHeight, modeState.active_mode,
+                                        active_snapshot, syncedEntryIndex,
+                                        now_monotonic - modeState.last_switch, fallback,
+                                    )
+                            prepared_train = None
                             if config["dualScreen"]:
                                 virtual1 = virtual1_candidate
                         timeAtStart = time.monotonic()
@@ -1747,6 +1816,16 @@ def main(max_frames: int | None = None):
                             transition_state,
                             time.monotonic(),
                         )
+                    if record_writer is not None:
+                        if transition_state is not None:
+                            transition_pause = max(MINIMUM_INTERMISSION_DURATION_S,
+                                                   config["transport"]["transitionDurationSeconds"])
+                            record_writer.set_pause(transition_state.visible_since + transition_pause)
+                        else:
+                            pause_until = device.record_pause_until
+                            if config["dualScreen"]:
+                                pause_until = min(pause_until, device1.record_pause_until)
+                            record_writer.set_pause(pause_until)
 
     except KeyboardInterrupt:
         pass
@@ -1757,11 +1836,20 @@ def main(max_frames: int | None = None):
     finally:
         if "refreshExecutor" in locals():
             refreshExecutor.shutdown(wait=False, cancel_futures=True)
+        if record_writer is not None:
+            record_writer.close()
         if "routeExecutor" in locals():
             routeExecutor.shutdown(wait=False, cancel_futures=True)
     # except KeyError as err:
     #     print(f"Error: Please ensure the {err} environment variable is set")
 
 if __name__ == "__main__":
-    main()
+    stop_requested = False
+
+    def request_stop(_signum, _frame):
+        global stop_requested
+        stop_requested = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    main(should_stop=lambda: stop_requested)
 

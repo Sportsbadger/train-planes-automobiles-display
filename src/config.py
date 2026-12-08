@@ -154,6 +154,7 @@ def loadConfig():
 
     data["targetFPS"] = _env_int("targetFPS", 70, 0, 240)
     data["scrollSpeed"] = parse_scroll_speed(os.getenv("scrollSpeed"))
+    data["smoothHorizontalScroll"] = _env_bool("smoothHorizontalScroll")
     data["refreshTime"] = _env_int("refreshTime", 120, 1)
     data["fpsTime"] = _env_int("fpsTime", 10, 1)
     data["performanceTiming"] = _env_bool("performanceTiming")

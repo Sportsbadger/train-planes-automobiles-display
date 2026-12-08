@@ -253,11 +253,16 @@ def _save_forever(db, records):
     ))
 
 
-def _database_boards(db, timestamp):
+def _database_boards(db, timestamp, windows=DEFAULT_RECORD_WINDOWS):
     boards = []
+    week_count = None
     for window, duration in (("day", DAY_SECONDS), ("week", WEEK_SECONDS)):
+        if window not in windows:
+            continue
         cutoff = timestamp - duration
         count = db.execute("SELECT COUNT(*) FROM observations WHERE timestamp >= ?", (cutoff,)).fetchone()[0]
+        if window == "week":
+            week_count = count
         records = []
         for definition in METRIC_DEFINITIONS:
             # Column and order names are constants from METRIC_DEFINITIONS.
@@ -281,8 +286,13 @@ def _database_boards(db, timestamp):
                 if record is not None:
                     records.append(record)
         boards.append(AdsbRecordBoard(window, WINDOW_TITLES[window], count, records))
-    boards.append(AdsbRecordBoard("forever", WINDOW_TITLES["forever"], boards[-1].observation_count,
-                                 _ordered_records(_database_forever(db))))
+    if "forever" in windows:
+        if week_count is None:
+            week_count = db.execute(
+                "SELECT COUNT(*) FROM observations WHERE timestamp >= ?", (timestamp - WEEK_SECONDS,)
+            ).fetchone()[0]
+        boards.append(AdsbRecordBoard("forever", WINDOW_TITLES["forever"], week_count,
+                                     _ordered_records(_database_forever(db))))
     return boards
 
 
@@ -309,12 +319,14 @@ def update_adsb_record_store(
 def load_adsb_record_boards(
     store_path: Path,
     now: float | None = None,
+    *,
+    windows: Sequence[RecordWindow] = DEFAULT_RECORD_WINDOWS,
 ) -> list[AdsbRecordBoard]:
     """Load only indexed rolling extrema and counts rather than the entire history."""
     timestamp = time.time() if now is None else now
     with _record_database(store_path) as db:
         db.execute("BEGIN")
-        return _database_boards(db, timestamp)
+        return _database_boards(db, timestamp, windows)
 
 
 def backup_adsb_record_store(store_path: Path, destination: Path) -> None:

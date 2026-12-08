@@ -321,11 +321,13 @@ def test_invalid_configuration_uses_safe_defaults(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["train", "adsb", "adsb-records", "plane-alert"])
-def test_all_modes_render_headless_on_two_screens(monkeypatch, mode):
+@pytest.mark.parametrize("smooth_horizontal", [False, True])
+def test_all_modes_render_headless_on_two_screens(monkeypatch, mode, smooth_horizontal):
     import main
     monkeypatch.setenv("headless", "True")
     monkeypatch.setenv("dualScreen", "True")
     monkeypatch.setenv("targetFPS", "0")
+    monkeypatch.setenv("smoothHorizontalScroll", str(smooth_horizontal))
     monkeypatch.setenv("transportModes", mode)
     monkeypatch.setenv("transportModeCycleCount", "1")
     monkeypatch.setenv("adsbEnabled", "False")
@@ -458,3 +460,60 @@ def test_prefetch_uses_displayed_snapshot_and_stops_estimating_after_request(mon
     assert len(prefetches) == 1
     assert len(estimates) > 1
     assert all(value is refreshed[0] and request_count == 0 for value, request_count in estimates)
+
+
+def test_train_view_is_prepared_after_transition_is_visible_and_then_reused(monkeypatch):
+    import main
+    from scroll_sync import ScrollCompletion
+
+    for key, value in {
+        "headless": "True", "dualScreen": "False", "targetFPS": "0",
+        "transportModes": "adsb,train", "transportModeCycleCount": "1",
+        "adsbRefreshTime": "120", "loopDepartureInterval": "100",
+        "transportTransitionDurationSeconds": "2", "screenBlankHours": "",
+        "debug": "False", "performanceTiming": "False",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            self.now += 0.25
+            return self.now
+
+    events = []
+
+    class View:
+        def __init__(self, label, completion=None):
+            self.label = label
+            self.completion = completion
+
+        def refresh(self):
+            events.append(self.label)
+            if self.completion:
+                self.completion.mark_cycle_complete()
+
+    def draw_mode(_primary, _secondary, _width, _height, mode, *_):
+        assert mode == "adsb", "Rail should reuse its prepared view"
+        completion = ScrollCompletion(required_cycles=1)
+        return View("adsb", completion), None, completion
+
+    def prepare_rail(_primary, _secondary, _width, _height, _value, *, clear_on_build):
+        assert clear_on_build is False
+        events.append("prepare")
+        return View("rail"), None
+
+    monkeypatch.setattr(main, "time", Clock())
+    monkeypatch.setattr(main, "ThreadPoolExecutor", ImmediateExecutor)
+    monkeypatch.setattr(main, "loadData", lambda *_: (False, False, "Test"))
+    monkeypatch.setattr(main, "loadAdsbData", lambda *_: ["aircraft"])
+    monkeypatch.setattr(main, "drawStartup", lambda *args, **kwargs: View("startup"))
+    monkeypatch.setattr(main, "drawTransitionScreen", lambda *_: View("transition"))
+    monkeypatch.setattr(main, "draw_cached_mode", draw_mode)
+    monkeypatch.setattr(main, "draw_cached_train_signage", prepare_rail)
+
+    main.main(max_frames=12)
+
+    assert events.count("prepare") == 1
+    assert events.index("transition") < events.index("prepare") < events.index("rail")
