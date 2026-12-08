@@ -1,4 +1,5 @@
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import json
@@ -411,6 +412,76 @@ def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode)
     assert not completion.entry_complete
     assert sample(6.0).tobytes() == final.tobytes()
     assert completion.entry_complete
+
+
+@pytest.mark.parametrize("mode", ["adsb", "plane-alert", "adsb-records"])
+def test_lower_row_limits_are_independent_of_featured_entries(monkeypatch, mode):
+    import data_sources
+    import main
+
+    for key, value in {
+        "transportModes": "adsb,plane-alert",
+        "adsbHomeLat": "51", "adsbHomeLon": "0", "adsbMaxDistanceNm": "",
+        "adsbMinAltitudeFt": "", "adsbRouteLookupEnabled": "False",
+        "adsbDisplayCount": "5", "adsbLowerRowCount": "10",
+        "planeAlertDisplayCount": "5", "planeAlertLowerRowCount": "10",
+        "adsbRecordsLowerRowCount": "3",
+    }.items():
+        monkeypatch.setenv(key, value)
+    config = loadConfig()
+    monkeypatch.setattr(main, "config", config, raising=False)
+    font = main.makeFont("Dot Matrix Regular.ttf", 10)
+    monkeypatch.setattr(main, "font", font, raising=False)
+    monkeypatch.setattr(main, "fontBold", font, raising=False)
+    config["adsb"].update(topLeftTemplate="Aircraft {position}", nextLeftTemplate="Aircraft {position}")
+    config["planeAlert"].update(topLeftTemplate="Alert {position}", nextLeftTemplate="Alert {position}")
+
+    if mode == "adsb":
+        payload = {"aircraft": [
+            {"hex": f"{i:06x}", "lat": 51, "lon": i / 100, "seen": 1}
+            for i in range(20)
+        ]}
+        monkeypatch.setattr(data_sources, "fetch_aircraft_json", lambda *a, **kw: payload)
+        observations = []
+        monkeypatch.setattr(data_sources, "save_aircraft_records", lambda _, aircraft, *a: observations.extend(aircraft))
+        entries = data_sources.loadAdsbData(config["adsb"])
+        assert observations == entries[:5]
+        label = "Aircraft"
+    elif mode == "plane-alert":
+        payload = [{"hex": f"{i:06x}", "index": i} for i in range(20)]
+        monkeypatch.setattr(data_sources, "fetch_plane_alert_json", lambda *a, **kw: payload)
+        entries = data_sources.loadPlaneAlertData(config["planeAlert"])
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(payload).encode()
+        with closing(PlaneAlertHistoryCache()) as history:
+            monkeypatch.setattr(history.http, "get", lambda *a, **kw: response)
+            assert data_sources.loadPlaneAlertData(config["planeAlert"], history) == entries
+        label = "Alert"
+    else:
+        records = [
+            AdsbMetricRecord(f"metric{i}", f"Record {i}", i, "ft", f"TEST{i}", "A320", 0)
+            for i in range(8)
+        ]
+        entries = [AdsbRecordBoard("day", "Last 24 Hours", 8, records)]
+
+    if mode != "adsb-records":
+        assert len(entries) == 15
+        assert main.mode_entry_count(mode, entries, config) == 5
+
+    featured = []
+    lower_rows = []
+    monkeypatch.setattr(main, "renderAdsbSummary", lambda left, *_: featured.append(left))
+    monkeypatch.setattr(main, "build_summary_row_loop", lambda _, rows, *a: lower_rows.extend(rows))
+    device = main.ssd1322(main.noop(), width=256, height=64)
+    main.draw_cached_mode(device, None, 256, 64, mode, entries, 4, 0, None)
+
+    if mode == "adsb-records":
+        assert featured == ["Last 24 Hours"]
+        assert len(lower_rows) == 3
+    else:
+        assert featured == [f"{label} 5"]
+        assert [left for left, _ in lower_rows] == [f"{label} {i}" for i in range(6, 16)]
 
 
 def test_cycle_mode_rotates_after_completed_entries_not_estimate(monkeypatch):

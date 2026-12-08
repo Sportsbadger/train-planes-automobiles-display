@@ -10,6 +10,7 @@ from plane_alert import fetch_plane_alert_json, parse_plane_alerts
 from trains import loadDeparturesForStation
 from open import isRun
 from record_writer import save_aircraft_records
+from scroll_sync import aircraft_snapshot_limit
 
 
 def loadData(apiConfig, journeyConfig, config):
@@ -40,7 +41,7 @@ def loadPlaneAlertData(planeAlertConfig: dict[str, Any], history_cache=None):
     return parse_plane_alerts(
         payload,
         planeAlertConfig["maxAgeHours"],
-        int(planeAlertConfig["displayCount"]),
+        aircraft_snapshot_limit(planeAlertConfig),
         time_offset_hours=float(planeAlertConfig["timeOffsetHours"]),
         display_timezone=planeAlertConfig["displayTimezone"],
     )
@@ -66,14 +67,15 @@ def loadAdsbData(adsbConfig, route_cache=None, http=None, timing=False, record_w
             float(adsbConfig["maxAgeSeconds"]),
             adsbConfig["maxDistanceNm"],
             adsbConfig["minAltitudeFt"],
-            int(adsbConfig["displayCount"]),
+            aircraft_snapshot_limit(adsbConfig),
         )
     if adsbConfig["routeLookupEnabled"] and aircraft and route_cache is not None:
         aircraft = route_cache.apply(aircraft, adsbConfig)
+    featured_aircraft = aircraft[:int(adsbConfig["displayCount"])]
     if record_writer is None:
-        save_aircraft_records(Path(adsbConfig["recordsStorePath"]), aircraft, time(), timing)
+        save_aircraft_records(Path(adsbConfig["recordsStorePath"]), featured_aircraft, time(), timing)
     else:
-        record_writer.submit(aircraft)
+        record_writer.submit(featured_aircraft)
     return aircraft
 
 

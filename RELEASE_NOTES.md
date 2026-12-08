@@ -1,3 +1,7 @@
+# Release 0.7.7 — lower-row display limits
+
+- ADS-B, Watchlist and Statistics have separate limits for the lower two rows. ADS-B and Watchlist can show entries beyond the featured top-line rotation.
+
 # Release 0.7.6 — scrolling summary rows
 
 - The lower two rows slide through upcoming aircraft in ADS-B and Watchlist, and through each period's records in Statistics. The display shows at least one full pass through the lower rows before advancing the featured entry or statistics period.

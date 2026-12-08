@@ -13,6 +13,11 @@ DETAIL_SCROLL_PAUSE_S = 1.0
 SCROLL_EXIT_PAUSE_S = 0.16
 
 
+def aircraft_snapshot_limit(config: dict) -> int:
+    """Keep enough entries to follow the last featured aircraft with a full lower list."""
+    return int(config["displayCount"]) + (config.get("lowerRowCount") or 0)
+
+
 def parse_scroll_speed(value: str | None) -> float:
     """Return a valid positive speed, or the default for malformed input."""
     try:

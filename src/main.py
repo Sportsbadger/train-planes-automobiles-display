@@ -65,6 +65,7 @@ from scroll_sync import (
     ScrollCompletion,
     ScrollGeometry,
     ScrollMotion,
+    aircraft_snapshot_limit,
     departure_loop_frame,
     mode_scroll_required_cycles,
 )
@@ -193,13 +194,19 @@ def _calculate_mode_entry_interval(mode, app_config, value):
 def _max_summary_row_count(mode, value, app_config):
     if not isinstance(value, list):
         return 0
-    if mode == "adsb":
-        return min(len(value), app_config["adsb"]["displayCount"])
-    if mode == "plane-alert":
-        return min(len(value), app_config["planeAlert"]["displayCount"])
+    if mode in {"adsb", "plane-alert"}:
+        settings = app_config["adsb" if mode == "adsb" else "planeAlert"]
+        return _aircraft_summary_window(settings, len(value))
     if mode == "adsb-records":
-        return max((len(board.records) for board in value), default=0)
+        limit = app_config["adsb"]["recordsLowerRowCount"]
+        available = max((len(board.records) for board in value), default=0)
+        return available if limit is None else min(available, limit)
     return 0
+
+
+def _aircraft_summary_window(settings, available):
+    limit = settings["lowerRowCount"]
+    return min(available, settings["displayCount"] if limit is None else limit)
 
 
 def _summary_page_interval(page_count, detail_duration, app_config):
@@ -785,8 +792,10 @@ def build_summary_row_loop(
     detail_text: str,
     detail_cycles: int,
     completion: ScrollCompletion | None,
-) -> snapshot:
+) -> snapshot | None:
     """Build a snapshot that slides through pairs of compact summary rows."""
+    if not rows:
+        return None
     pages = []
     for start in range(0, len(rows), 2):
         page = Image.new("L", (width, LOWER_ROWS_BLOCK_HEIGHT))
@@ -923,7 +932,9 @@ def drawAdsbSignage(
     )
 
     remaining = select_secondary_aircraft_display_rows(
-        display_aircraft, featured_index, window=len(display_aircraft),
+        aircraft[:aircraft_snapshot_limit(config["adsb"])],
+        featured_index,
+        window=_aircraft_summary_window(config["adsb"], len(aircraft)),
     )
     rows = [
         (config["transport"]["lastLineText"], None)
@@ -950,7 +961,8 @@ def drawAdsbSignage(
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
-    virtualViewport.add_hotspot(rowThree, (0, 24))
+    if rowThree is not None:
+        virtualViewport.add_hotspot(rowThree, (0, 24))
 
     virtualViewport.add_hotspot(rowTime, (0, 50))
 
@@ -1006,8 +1018,9 @@ def drawAdsbRecordsSignage(
         interval=SCROLL_SNAPSHOT_INTERVAL_S,
     )
 
-    rows = [(format_record_line(record), record.aircraft_type) for record in board.records]
-    if not rows:
+    limit = config["adsb"]["recordsLowerRowCount"]
+    rows = [(format_record_line(record), record.aircraft_type) for record in board.records[:limit]]
+    if not rows and limit != 0:
         rows = [("Collecting first records", None)]
     rowThree = build_summary_row_loop(
         width, rows, scroll_text, mode_scroll_required_cycles("adsb-records"), scroll_completion,
@@ -1025,7 +1038,8 @@ def drawAdsbRecordsSignage(
 
     virtualViewport.add_hotspot(rowOne, (0, 0))
     virtualViewport.add_hotspot(rowTwo, (0, 12))
-    virtualViewport.add_hotspot(rowThree, (0, 24))
+    if rowThree is not None:
+        virtualViewport.add_hotspot(rowThree, (0, 24))
     virtualViewport.add_hotspot(rowTime, (0, 50))
 
     return virtualViewport
@@ -1124,7 +1138,9 @@ def drawPlaneAlertSignage(
     )
 
     remaining = select_secondary_plane_alert_display_rows(
-        display_alerts, featured_index, window=len(display_alerts),
+        alerts[:aircraft_snapshot_limit(config["planeAlert"])],
+        featured_index,
+        window=_aircraft_summary_window(config["planeAlert"], len(alerts)),
     )
     rows = [
         (config["transport"]["lastLineText"], None)
@@ -1151,7 +1167,8 @@ def drawPlaneAlertSignage(
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
-    virtualViewport.add_hotspot(rowThree, (0, 24))
+    if rowThree is not None:
+        virtualViewport.add_hotspot(rowThree, (0, 24))
 
     virtualViewport.add_hotspot(rowTime, (0, 50))
 

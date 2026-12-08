@@ -13,6 +13,8 @@ from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
 import requests
 
+from scroll_sync import aircraft_snapshot_limit
+
 LAST_LINE_TEXT = "****Last Line****"
 
 TIMESTAMP_FORMATS = (
@@ -186,12 +188,13 @@ class PlaneAlertHistoryCache:
             config["sourceUrl"], float(config["fetchTimeout"]), config["userAgent"],
             http=self.http, decoder=self.decode,
         )
-        key = (self.digest, config["displayCount"], config["maxAgeHours"],
+        limit = aircraft_snapshot_limit(config)
+        key = (self.digest, limit, config["maxAgeHours"],
                config["timeOffsetHours"], config["displayTimezone"])
         if self.digest is not None and config["maxAgeHours"] is None and key == self.parsed_key:
             return self.parsed
         self.parsed = parse_plane_alerts(
-            payload, config["maxAgeHours"], int(config["displayCount"]),
+            payload, config["maxAgeHours"], limit,
             time_offset_hours=float(config["timeOffsetHours"]),
             display_timezone=config["displayTimezone"],
         )

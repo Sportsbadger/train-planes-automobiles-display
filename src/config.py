@@ -235,6 +235,7 @@ def loadConfig():
     )
     data["adsb"]["refreshTime"] = _env_int("adsbRefreshTime", 10, minimum=1)
     data["adsb"]["displayCount"] = _env_int("adsbDisplayCount", 5, minimum=1)
+    data["adsb"]["lowerRowCount"] = _env_optional_int("adsbLowerRowCount", minimum=0)
     data["adsb"]["homeLat"] = _env_optional_float("adsbHomeLat")
     data["adsb"]["homeLon"] = _env_optional_float("adsbHomeLon")
     for setting, bound in (("homeLat", 90), ("homeLon", 180)):
@@ -289,6 +290,7 @@ def loadConfig():
     data["adsb"]["recordsWindows"] = normalize_record_windows(
         os.getenv("adsbRecordsWindows"),
     )
+    data["adsb"]["recordsLowerRowCount"] = _env_optional_int("adsbRecordsLowerRowCount", minimum=0)
 
     data["planeAlert"]["enabled"] = _env_bool(
         "planeAlertEnabled",
@@ -325,6 +327,7 @@ def loadConfig():
         minimum=1,
         maximum=MAX_PLANE_ALERT_DISPLAY_COUNT,
     )
+    data["planeAlert"]["lowerRowCount"] = _env_optional_int("planeAlertLowerRowCount", minimum=0)
     data["planeAlert"]["maxAgeHours"] = _env_optional_float(
         "planeAlertMaxAgeHours",
     )
