@@ -93,5 +93,5 @@ data:
     - planeAlertRefreshTime: 30
     - planeAlertDisplayCount: 30
     - planeAlertTimeOffset: 0
-version: 0.7.3
+version: 0.7.4
 

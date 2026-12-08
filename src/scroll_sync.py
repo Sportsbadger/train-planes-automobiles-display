@@ -60,6 +60,14 @@ class ScrollMotion:
     completion: ScrollCompletion | None = None
     started_at: float | None = None
 
+    def reading_pause_until(self, now: float) -> float:
+        """Return the deadline of the stationary pause before text slides."""
+        if self.started_at is None or (self.completion is not None and self.completion.complete):
+            return 0.0
+        pause_start = self.started_at + self.geometry.height / self.geometry.speed
+        pause_end = pause_start + self.geometry.initial_pause_s
+        return pause_end if pause_start <= now < pause_end else 0.0
+
     def sample(self, now: float) -> tuple[int, int] | None:
         if self.completion is not None and self.completion.complete:
             return None

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 
@@ -82,6 +83,35 @@ def test_update_adsb_record_store_builds_rolling_and_all_time_records(tmp_path):
     assert all_time.title == "All Time"
     assert all_time.records[0].aircraft_label == "OLDER"
     assert all_time.records[4].aircraft_label == "OLDER"
+
+
+def test_records_queries_skip_unrequested_windows(tmp_path, monkeypatch):
+    import adsb_records
+
+    path = tmp_path / "records.sqlite3"
+    now = 1_000_000.0
+    plane = aircraft("abc", "TEST", 5_000, 120, 10.0)
+    update_adsb_record_store(path, [plane], now=now - 2 * adsb_records.DAY_SECONDS, build_boards=False)
+    update_adsb_record_store(path, [plane], now=now, build_boards=False)
+    expected = load_adsb_record_boards(path, now=now)
+    statements = []
+    open_database = adsb_records._record_database
+
+    @contextmanager
+    def trace_database(path):
+        with open_database(path) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+
+    monkeypatch.setattr(adsb_records, "_record_database", trace_database)
+    assert load_adsb_record_boards(path, now=now, windows=["day"]) == expected[:1]
+    assert sum("ORDER BY" in sql for sql in statements) == len(adsb_records.METRIC_DEFINITIONS)
+    assert not any("SELECT metric, record FROM forever" in sql for sql in statements)
+
+    statements.clear()
+    assert load_adsb_record_boards(path, now=now, windows=["forever"]) == expected[2:]
+    assert expected[-1].observation_count == 2
+    assert not any("ORDER BY" in sql for sql in statements)
 
 
 def metric_record(metric: str, value: float) -> AdsbMetricRecord:

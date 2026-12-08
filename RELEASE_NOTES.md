@@ -1,3 +1,9 @@
+# Release 0.7.4 — display efficiency trial
+
+- ADS-B observation writes use a bounded background queue. The writer prefers a scroll pause or static transition and stops waiting for a pause after two seconds. Normal shutdown drains submitted batches and observations retain their capture times.
+- Rail prepares its view while the startup or transition image is still displayed, then reuses it if the same data is current.
+- ADS-B Stats query only the configured windows. Saving observations, retaining history and updating all-time records continue independently of that selection.
+
 # Release 0.7.0 — reliability and performance
 
 Release candidate following the scroll-speed and stalled-transition fixes (PRs #41 and #42).
