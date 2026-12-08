@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Literal, Mapping, Sequence
 
 from adsb import AdsbAircraft, format_altitude, format_speed
@@ -42,6 +45,7 @@ class AdsbMetricRecord:
     aircraft_label: str
     aircraft_type: str
     timestamp: float
+    aircraft_hex: str = ""
 
 
 @dataclass(frozen=True)
@@ -179,70 +183,159 @@ class AdsbRecordStoreError(ValueError):
     """Raised when ADS-B record storage cannot be read or written."""
 
 
+def _database_path(store_path: Path) -> Path:
+    """Keep legacy JSON as a migration backup; never overwrite it."""
+    return store_path if store_path.suffix in {".db", ".sqlite3"} else store_path.with_suffix(".sqlite3")
+
+
+@contextmanager
+def _record_database(store_path: Path):
+    db_path = _database_path(store_path)
+    db = None
+    try:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(db_path, timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=15000")
+        # A transaction serializes migration and subsequent writers.
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT)")
+        db.execute("""CREATE TABLE IF NOT EXISTS observations (
+            timestamp REAL NOT NULL, hex TEXT NOT NULL, label TEXT NOT NULL,
+            aircraft_type TEXT NOT NULL, altitude_ft INTEGER, speed_kt INTEGER,
+            distance_nm REAL, vertical_rate_fpm INTEGER)""")
+        db.execute("CREATE INDEX IF NOT EXISTS observation_time ON observations(timestamp)")
+        db.execute("CREATE TABLE IF NOT EXISTS forever (metric TEXT PRIMARY KEY, record TEXT NOT NULL)")
+        schema = db.execute("SELECT value FROM metadata WHERE key='schema'").fetchone()
+        if schema is None:
+            if store_path != db_path and store_path.exists():
+                legacy = _load_store(store_path)
+                _insert_observations(db, _read_observations(legacy))
+                _save_forever(db, _read_forever_records(legacy))
+            db.execute("INSERT INTO metadata VALUES ('schema', '1')")
+        elif schema["value"] != "1":
+            raise AdsbRecordStoreError("Unsupported ADS-B records database schema")
+        db.commit()
+        yield db
+        db.commit()
+    except (OSError, sqlite3.Error) as err:
+        if db is not None:
+            db.rollback()
+        raise AdsbRecordStoreError(f"ADS-B record database could not be accessed: {db_path}") from err
+    finally:
+        if db is not None:
+            db.close()
+
+
+def _insert_observations(db, observations):
+    db.executemany(
+        """INSERT INTO observations(timestamp, hex, label, aircraft_type, altitude_ft,
+           speed_kt, distance_nm, vertical_rate_fpm) VALUES
+           (:timestamp, :hex, :label, :aircraft_type, :altitude_ft, :speed_kt,
+            :distance_nm, :vertical_rate_fpm)""",
+        (asdict(item) for item in observations),
+    )
+
+
+def _database_forever(db):
+    result = {}
+    for row in db.execute("SELECT metric, record FROM forever"):
+        record = _parse_metric_record(json.loads(row["record"]))
+        if record:
+            result[row["metric"]] = record
+    return result
+
+
+def _save_forever(db, records):
+    db.executemany("INSERT OR REPLACE INTO forever VALUES (?, ?)", (
+        (key, json.dumps(asdict(record), separators=(",", ":")))
+        for key, record in records.items()
+    ))
+
+
+def _database_boards(db, timestamp):
+    boards = []
+    for window, duration in (("day", DAY_SECONDS), ("week", WEEK_SECONDS)):
+        cutoff = timestamp - duration
+        count = db.execute("SELECT COUNT(*) FROM observations WHERE timestamp >= ?", (cutoff,)).fetchone()[0]
+        records = []
+        for definition in METRIC_DEFINITIONS:
+            # Column and order names are constants from METRIC_DEFINITIONS.
+            field = definition.field
+            clauses = ["timestamp >= ?", f"{field} IS NOT NULL"]
+            params = [cutoff]
+            if definition.minimum_value is not None:
+                clauses.append(f"{field} >= ?")
+                params.append(definition.minimum_value)
+            if definition.maximum_value is not None:
+                clauses.append(f"{field} <= ?")
+                params.append(definition.maximum_value)
+            direction = "DESC" if definition.direction == "max" else "ASC"
+            row = db.execute(
+                f"SELECT * FROM observations WHERE {' AND '.join(clauses)} "
+                f"ORDER BY {field} {direction}, timestamp DESC, rowid ASC LIMIT 1",
+                params,
+            ).fetchone()
+            if row is not None:
+                record = _best_metric_record([AdsbRecordObservation(**dict(row))], definition)
+                if record is not None:
+                    records.append(record)
+        boards.append(AdsbRecordBoard(window, WINDOW_TITLES[window], count, records))
+    boards.append(AdsbRecordBoard("forever", WINDOW_TITLES["forever"], boards[-1].observation_count,
+                                 _ordered_records(_database_forever(db))))
+    return boards
+
+
 def update_adsb_record_store(
     store_path: Path,
     aircraft: Iterable[AdsbAircraft],
     now: float | None = None,
+    *,
+    build_boards: bool = True,
 ) -> list[AdsbRecordBoard]:
-    """Persist aircraft observations and return updated record boards.
-
-    Args:
-        store_path: JSON file used for durable ADS-B record storage.
-        aircraft: ADS-B aircraft observations to add to the store.
-        now: Optional Unix timestamp, primarily for tests.
-
-    Returns:
-        Display-ready record boards for day, week, and forever windows.
-
-    Raises:
-        AdsbRecordStoreError: If the existing store is malformed.
-    """
+    """Append only new observations and update all-time extrema transactionally."""
     timestamp = time.time() if now is None else now
-    store = _load_store(store_path)
-    observations = _read_observations(store)
-    observations.extend(
-        aircraft_to_observation(aircraft_item, timestamp)
-        for aircraft_item in aircraft
-    )
-    observations = prune_observations(observations, timestamp)
-
-    forever_records = _read_forever_records(store)
-    forever_records = merge_forever_records(forever_records, observations)
-
-    _write_store(
-        store_path,
-        {
-            "version": CURRENT_STORE_VERSION,
-            "observations": [asdict(item) for item in observations],
-            "forever": {
-                key: asdict(value) for key, value in forever_records.items()
-            },
-        },
-    )
-    return build_record_boards(observations, forever_records, timestamp)
+    observations = [aircraft_to_observation(item, timestamp) for item in aircraft]
+    with _record_database(store_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        _insert_observations(db, observations)
+        db.execute("DELETE FROM observations WHERE timestamp < ?", (timestamp - WEEK_SECONDS,))
+        previous = _database_forever(db)
+        updated = merge_forever_records(previous, observations)
+        _save_forever(db, {key: value for key, value in updated.items() if previous.get(key) != value})
+        return _database_boards(db, timestamp) if build_boards else []
 
 
 def load_adsb_record_boards(
     store_path: Path,
     now: float | None = None,
 ) -> list[AdsbRecordBoard]:
-    """Load record boards from persistent ADS-B record storage.
-
-    Args:
-        store_path: JSON file used for durable ADS-B record storage.
-        now: Optional Unix timestamp, primarily for tests.
-
-    Returns:
-        Display-ready record boards. Missing storage returns empty boards.
-
-    Raises:
-        AdsbRecordStoreError: If the existing store is malformed.
-    """
+    """Load only indexed rolling extrema and counts rather than the entire history."""
     timestamp = time.time() if now is None else now
-    store = _load_store(store_path)
-    observations = prune_observations(_read_observations(store), timestamp)
-    forever_records = _read_forever_records(store)
-    return build_record_boards(observations, forever_records, timestamp)
+    with _record_database(store_path) as db:
+        db.execute("BEGIN")
+        return _database_boards(db, timestamp)
+
+
+def backup_adsb_record_store(store_path: Path, destination: Path) -> None:
+    """Create a consistent database backup without stopping the running display."""
+    if destination.resolve() in {_database_path(store_path).resolve(), store_path.resolve()}:
+        raise AdsbRecordStoreError("Backup destination must be different from the live database")
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=destination.parent, suffix=".sqlite3", delete=False) as tmp:
+            temporary_path = Path(tmp.name)
+        try:
+            with _record_database(store_path) as db:
+                with closing(sqlite3.connect(temporary_path)) as target:
+                    db.backup(target)
+                    if target.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                        raise AdsbRecordStoreError("ADS-B records backup failed integrity check")
+            temporary_path.replace(destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    except (OSError, sqlite3.Error) as err:
+        raise AdsbRecordStoreError("ADS-B records backup failed") from err
 
 
 def trim_adsb_record_store(
@@ -253,68 +346,44 @@ def trim_adsb_record_store(
     forever_metrics: Iterable[str] = (),
     dry_run: bool = False,
 ) -> AdsbRecordTrimResult:
-    """Remove erroneous observations and all-time records from storage.
+    """Trim records transactionally, preserving a backup before a real trim."""
+    hex_keys = {_normalize_match_value(value) for value in hex_values}
+    label_keys = {_normalize_match_value(value) for value in labels}
+    metric_keys = {_normalize_match_value(value) for value in forever_metrics}
+    def remove_forever(key, value):
+        return (_normalize_match_value(key) in metric_keys
+                or _normalize_match_value(value.aircraft_label) in label_keys
+                or _normalize_match_value(value.aircraft_hex) in hex_keys)
 
-    Args:
-        store_path: JSON file used for durable ADS-B record storage.
-        hex_values: Aircraft hex identifiers to remove from rolling windows.
-        labels: Aircraft labels/callsigns to remove from rolling and forever records.
-        forever_metrics: All-time metric keys to clear, for example ``highest``.
-        dry_run: When true, validate and report counts without writing.
-
-    Returns:
-        Counts before and after the trim.
-
-    Raises:
-        AdsbRecordStoreError: If the existing store is malformed.
-    """
-    store = _load_store(store_path)
-    observations = _read_observations(store)
-    forever_records = _read_forever_records(store)
-    normalized_hex_values = {_normalize_match_value(value) for value in hex_values}
-    normalized_labels = {_normalize_match_value(value) for value in labels}
-    normalized_metrics = {_normalize_match_value(value) for value in forever_metrics}
-
-    trimmed_observations = [
-        observation
-        for observation in observations
-        if not _matches_trim_criteria(
-            _normalize_match_value(observation.hex),
-            _normalize_match_value(observation.label),
-            normalized_hex_values,
-            normalized_labels,
-        )
-    ]
-    trimmed_forever_records = {
-        key: record
-        for key, record in forever_records.items()
-        if (
-            _normalize_match_value(key) not in normalized_metrics
-            and _normalize_match_value(record.aircraft_label) not in normalized_labels
-        )
-    }
-
-    result = AdsbRecordTrimResult(
-        observations_before=len(observations),
-        observations_after=len(trimmed_observations),
-        forever_before=len(forever_records),
-        forever_after=len(trimmed_forever_records),
-    )
-    if dry_run:
-        return result
-
-    _write_store(
-        store_path,
-        {
-            "version": CURRENT_STORE_VERSION,
-            "observations": [asdict(item) for item in trimmed_observations],
-            "forever": {
-                key: asdict(value)
-                for key, value in trimmed_forever_records.items()
-            },
-        },
-    )
-    return result
+    # Dry-running against an unmigrated JSON store must not create a database.
+    if dry_run and not _database_path(store_path).exists():
+        legacy = _load_store(store_path) if store_path != _database_path(store_path) else {}
+        observations = _read_observations(legacy)
+        forever = _read_forever_records(legacy)
+        after = sum(not _matches_trim_criteria(
+            _normalize_match_value(row.hex), _normalize_match_value(row.label), hex_keys, label_keys
+        ) for row in observations)
+        forever_after = sum(not remove_forever(key, value) for key, value in forever.items())
+        return AdsbRecordTrimResult(len(observations), after, len(forever), forever_after)
+    if not dry_run:
+        backup_adsb_record_store(store_path, _database_path(store_path).with_suffix(".pretrim.sqlite3"))
+    with _record_database(store_path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        forever = _database_forever(db)
+        observations_before = db.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+        removed = []
+        for row in db.execute("SELECT rowid, hex, label FROM observations"):
+            if _matches_trim_criteria(_normalize_match_value(row["hex"]), _normalize_match_value(row["label"]), hex_keys, label_keys):
+                removed.append((row["rowid"],))
+        forever_removed = [
+            (key,) for key, value in forever.items()
+            if remove_forever(key, value)
+        ]
+        if not dry_run:
+            db.executemany("DELETE FROM observations WHERE rowid = ?", removed)
+            db.executemany("DELETE FROM forever WHERE metric = ?", forever_removed)
+        return AdsbRecordTrimResult(observations_before, observations_before - len(removed),
+                                    len(forever), len(forever) - len(forever_removed))
 
 
 def aircraft_to_observation(
@@ -575,6 +644,7 @@ def _best_metric_record(
         aircraft_label=best.label,
         aircraft_type=best.aircraft_type,
         timestamp=best.timestamp,
+        aircraft_hex=best.hex,
     )
 
 
@@ -613,19 +683,6 @@ def _load_store(store_path: Path) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise AdsbRecordStoreError("ADS-B records store must be a JSON object")
     return payload
-
-
-def _write_store(store_path: Path, payload: Mapping[str, Any]) -> None:
-    try:
-        store_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = store_path.with_suffix(f"{store_path.suffix}.tmp")
-        with temp_path.open("w", encoding="utf-8") as file_handle:
-            json.dump(payload, file_handle, ensure_ascii=False, separators=(",", ":"))
-        temp_path.replace(store_path)
-    except OSError as err:
-        raise AdsbRecordStoreError(
-            f"ADS-B records store could not be written: {store_path}"
-        ) from err
 
 
 def _read_observations(store: Mapping[str, Any]) -> list[AdsbRecordObservation]:
@@ -694,6 +751,7 @@ def _parse_metric_record(item: Mapping[str, Any]) -> AdsbMetricRecord | None:
         aircraft_label=aircraft_label,
         aircraft_type=_clean_text(item.get("aircraft_type")),
         timestamp=timestamp,
+        aircraft_hex=_clean_text(item.get("aircraft_hex")),
     )
 
 

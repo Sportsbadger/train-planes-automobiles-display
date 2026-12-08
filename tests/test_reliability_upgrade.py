@@ -1,0 +1,460 @@
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+import json
+import sqlite3
+import sys
+
+import pytest
+import requests
+from PIL import Image, ImageFont
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from adsb import AdsbRoute, parse_aircraft
+from adsb_records import (
+    AdsbRecordBoard, backup_adsb_record_store, load_adsb_record_boards,
+    trim_adsb_record_store, update_adsb_record_store,
+)
+from bitmap_cache import BitmapTextCache
+from config import loadConfig
+from display_runtime import DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished, deduplicate_display
+from plane_alert import PlaneAlertHistoryCache, parse_plane_alerts
+from route_cache import RouteCache
+from refresh_cache import AsyncRefreshCache
+from trains import ProcessDepartures, TrainDataError, loadDeparturesForStation
+
+
+class ImmediateExecutor:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def submit(self, fn, *args):
+        future = Future()
+        try:
+            future.set_result(fn(*args))
+        except Exception as err:
+            future.set_exception(err)
+        return future
+
+    def shutdown(self, *args, **kwargs):
+        pass
+
+
+def soap_board(services):
+    return f"""<s:Envelope xmlns:s="urn:soap" xmlns:x="urn:nre">
+      <s:Body><x:GetDepBoardWithDetailsResponse><x:GetStationBoardResult>
+      <x:locationName>Test</x:locationName>{services}
+      </x:GetStationBoardResult></x:GetDepBoardWithDetailsResponse></s:Body></s:Envelope>"""
+
+
+def test_split_train_and_sparse_bus_xml():
+    xml = soap_board("""
+      <x:trainServices><x:service><x:std>23:50</x:std><x:etd>Cancelled</x:etd>
+        <x:destination><x:location><x:locationName>A (City)</x:locationName></x:location>
+          <x:location><x:locationName>B</x:locationName></x:location></x:destination>
+        <x:subsequentCallingPoints>
+          <x:callingPointList><x:callingPoint><x:locationName>A</x:locationName><x:st>00:05</x:st></x:callingPoint></x:callingPointList>
+          <x:callingPointList><x:callingPoint><x:locationName>B</x:locationName></x:callingPoint></x:callingPointList>
+        </x:subsequentCallingPoints>
+      </x:service></x:trainServices>
+      <x:busServices><x:service><x:std>00:10</x:std><x:platform>bus</x:platform></x:service></x:busServices>
+    """)
+    departures, station = ProcessDepartures({"individualStationDepartureTime": True}, xml)
+    assert station == "Test"
+    assert departures[0]["destination_name"] == "A & B"
+    assert departures[0]["expected_departure_time"] == "Cancelled"
+    assert "A (00:05) with a portion going to B" in departures[0]["calling_at_list"]
+    assert departures[1]["platform"] == "bus"
+    assert departures[1]["operator"] == ""
+
+
+def test_no_departures_and_faults():
+    assert ProcessDepartures({}, soap_board("<x:trainServices/>")) == ([], "Test")
+    with pytest.raises(TrainDataError, match="SOAP fault"):
+        ProcessDepartures({}, '<s:Envelope xmlns:s="urn:soap"><s:Body><s:Fault/></s:Body></s:Envelope>')
+    with pytest.raises(TrainDataError):
+        ProcessDepartures({}, "malformed")
+
+
+def test_http_status_checked_before_xml_parsing(monkeypatch):
+    response = requests.Response()
+    response.status_code = 503
+    response.url = "https://example.test"
+    def post(*args, **kwargs):
+        assert kwargs["timeout"] == (5, 15)
+        return response
+    monkeypatch.setattr("trains.requests.post", post)
+    with pytest.raises(requests.HTTPError):
+        loadDeparturesForStation(
+            {"departureStation": "PAD", "destinationStation": "", "timeOffset": "0"},
+            "test", "10",
+        )
+
+
+def test_cache_retains_good_data_then_expires_and_recovers():
+    outcomes = iter([["good"], False, False, []])
+    calls = []
+    def loader():
+        calls.append(1)
+        return next(outcomes)
+    cache = AsyncRefreshCache(loader, 10, ImmediateExecutor())
+    cache.refresh_if_due(0)
+    assert cache.snapshot(0).value == ["good"]
+    cache.refresh_if_stale(3, 10)
+    assert len(calls) == 1
+    cache.refresh_if_due(10)
+    assert cache.snapshot(10).value == ["good"]
+    assert cache.snapshot(10).last_error is not None
+    cache.refresh_if_due(20)
+    assert cache.snapshot(20).value == ["good"]
+    assert cache.snapshot(30).display_value is False
+    cache.refresh_if_due(30)
+    assert len(calls) == 3  # bounded backoff
+    cache.refresh_if_due(40)
+    assert cache.snapshot(40).value == []
+    assert cache.snapshot(40).last_error is None
+
+
+def test_cache_expires_even_if_next_request_is_still_in_flight():
+    class DeferredExecutor:
+        def submit(self, fn, *args):
+            self.future = Future()
+            return self.future
+    executor = DeferredExecutor()
+    cache = AsyncRefreshCache(lambda: ["good"], 10, executor)
+    cache.refresh_if_due(0)
+    executor.future.set_result(["good"])
+    assert cache.snapshot(0).value == ["good"]
+    cache.refresh_if_due(10)
+    assert cache.snapshot(20).value == ["good"]
+    assert cache.snapshot(30).display_value is False
+    assert cache.snapshot(30).is_refreshing
+
+
+def test_position_age_preferred_and_missing_age_not_assumed_fresh():
+    payload = {"aircraft": [
+        {"hex": "stale", "lat": 51, "lon": 0, "seen": 1, "seen_pos": 60},
+        {"hex": "fresh", "lat": 51, "lon": 0, "seen": 1, "seen_pos": 0},
+        {"hex": "oldfeed", "lat": 51, "lon": 0, "seen": 2},
+        {"hex": "unknown", "lat": 51, "lon": 0},
+    ]}
+    result = parse_aircraft(payload, 51, 0, 30, None, None, 10)
+    assert [row.hex for row in result] == ["fresh", "oldfeed"]
+
+
+@pytest.mark.parametrize(("timestamp", "hour"), [
+    ("2026-01-01T12:00:00Z", 12),
+    ("2026-07-01T12:00:00Z", 13),
+    ("2026-07-01T14:00:00+02:00", 13),
+])
+def test_alert_timestamp_automatic_uk_timezone(timestamp, hour):
+    alert = parse_plane_alerts(
+        [{"hex": "abc", "timestamp": timestamp}], None, 1,
+        display_timezone="Europe/London",
+    )[0]
+    assert alert.timestamp.hour == hour
+    assert alert.timestamp.tzinfo is not None
+
+
+def test_alert_age_uses_absolute_time_not_summer_clock():
+    rows = parse_plane_alerts(
+        [{"hex": "abc", "timestamp": "2026-07-01T12:00:00Z"}],
+        0.5, 1, now=datetime(2026, 7, 1, 12, 31, tzinfo=timezone.utc),
+        display_timezone="Europe/London",
+    )
+    assert rows == []
+
+
+def test_exact_cycle_counts_and_train_page_clock():
+    clock = TrainPageClock(10)
+    assert clock.sample(0) == 0
+    assert clock.sample(9) == 9
+    assert clock.sample(100) == 10  # a stalled renderer cannot skip 9 pages
+    assert clock.completed_pages == 1
+    assert not cycle_finished("train", 3, 2, 1)
+    assert cycle_finished("train", 4, 2, 1)
+    assert not cycle_finished("adsb", 4, 5, 1)
+    assert cycle_finished("adsb", 5, 5, 1)
+
+
+def test_metadata_reused_until_snapshot_changes():
+    cache = ModeMetadataCache()
+    config = {}
+    value = []
+    calls = []
+    def calculate(*args):
+        calls.append(1)
+        return 5
+    assert cache.get("adsb", config, value, calculate) == 5
+    assert cache.get("adsb", config, value, calculate) == 5
+    assert len(calls) == 1
+    cache.get("adsb", config, [], calculate)
+    assert len(calls) == 2
+
+
+def test_bitmap_cache_has_a_byte_budget():
+    cache = BitmapTextCache(max_entries=100, max_bytes=150)
+    font = ImageFont.load_default()
+    for i in range(50):
+        cache.get(f"row {i}", font)
+    assert cache.bytes_used <= 150
+    assert len(cache) < 50
+
+
+def test_route_cache_returns_local_data_without_waiting_for_lookup():
+    class DeferredExecutor:
+        def submit(self, fn, *args):
+            self.future = Future()
+            return self.future
+    executor = DeferredExecutor()
+    cache = RouteCache(executor)
+    config = {"routeApiUrl": "https://example.test", "routeDisplay": "iata",
+              "routeFetchTimeout": 2, "userAgent": "test"}
+    aircraft = parse_aircraft({"aircraft": [
+        {"hex": "abc", "flight": "BAW1", "lat": 51, "lon": 0, "seen": 1}
+    ]}, 51, 0, 30, None, None, 1)
+    assert cache.apply(aircraft, config, now=0)[0].route == ""
+    key = (config["routeApiUrl"], "iata", "abc", "BAW1")
+    executor.future.set_result(([(key, "BAW1")], {"BAW1": AdsbRoute("BAW1", "LHR", "JFK")}))
+    assert cache.apply(aircraft, config, now=1)[0].route == "LHR-JFK"
+
+
+def test_plane_alert_reuses_identical_history(monkeypatch):
+    history = PlaneAlertHistoryCache()
+    class Response:
+        text = '{"hex":"abc","index":1,"timestamp":"2026-07-01T12:00:00Z"}\n'
+        status_code = 200
+        def raise_for_status(self):
+            pass
+    monkeypatch.setattr(history.http, "get", lambda *a, **kw: Response())
+    config = {"sourceUrl": "http://example.test:8083/cgi/stream.sh?mode=plane-alert&date=all",
+              "fetchTimeout": 1, "userAgent": "test", "displayCount": 5,
+              "maxAgeHours": None, "timeOffsetHours": 0, "displayTimezone": "Europe/London"}
+    first = history.load(config)
+    assert history.load(config) is first
+    history.close()
+
+
+def test_unchanged_frames_are_not_sent_until_periodic_resend():
+    class Device:
+        def __init__(self):
+            self.calls = 0
+        def display(self, image):
+            self.calls += 1
+    now = [0]
+    device = deduplicate_display(Device(), clock=lambda: now[0])
+    image = Image.new("1", (256, 64))
+    device.display(image)
+    device.display(image.copy())
+    assert device.calls == 1
+    now[0] = 10
+    device.display(image)
+    assert device.calls == 2
+    image.putpixel((0, 0), 1)
+    device.display(image)
+    assert device.calls == 3
+
+
+def test_display_timing_reports_moving_output_gaps_but_ignores_pauses(capsys):
+    from scroll_sync import ScrollGeometry, ScrollMotion
+
+    timing = DisplayTiming(target_fps=30, scroll_speed=30)
+    motion = ScrollMotion(ScrollGeometry(width=100, height=10, speed=30))
+    timing.frame("adsb", 1)
+    timing.scroll_sample(motion, (-1, 0))
+    timing.transferred(1, 1.010)
+    timing.scroll_sample(motion, (-4, 0))
+    timing.transferred(1.090, 1.100)
+    timing.scroll_sample(motion, (0, 0))
+    timing.transferred(3, 3.010)
+
+    report = capsys.readouterr().out
+    assert report.count("OLED scroll gap") == 1
+    assert "mode=adsb t=1.100 gap_ms=90.0 output_ms=10.0" in report
+
+
+def test_legacy_json_migration_backup_and_concurrent_updates(tmp_path):
+    path = tmp_path / "records.json"
+    legacy = {"version": 1, "observations": [
+        {"timestamp": 1000, "hex": "legacy", "label": "LEGACY", "aircraft_type": "",
+         "altitude_ft": 600, "speed_kt": 10, "distance_nm": 1, "vertical_rate_fpm": None}
+    ], "forever": {}}
+    path.write_text(json.dumps(legacy))
+    assert load_adsb_record_boards(path, now=1000)[0].observation_count == 1
+    aircraft = parse_aircraft({"aircraft": [
+        {"hex": "new", "lat": 51, "lon": 0, "seen": 1, "alt_baro": 900}
+    ]}, 51, 0, 30, None, None, 1)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(lambda _: update_adsb_record_store(path, aircraft, now=1001, build_boards=False), range(10)))
+    assert load_adsb_record_boards(path, now=1001)[0].observation_count == 11
+    assert json.loads(path.read_text()) == legacy
+    backup = tmp_path / "backup.sqlite3"
+    backup_adsb_record_store(path, backup)
+    with sqlite3.connect(backup) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert load_adsb_record_boards(backup, now=1001)[0].observation_count == 11
+    trimmed = trim_adsb_record_store(path, hex_values=["new"])
+    assert trimmed.observations_after == 1
+    assert trimmed.forever_after == 0
+    assert path.with_suffix(".pretrim.sqlite3").exists()
+
+
+def test_unmigrated_json_dry_run_does_not_create_database(tmp_path):
+    path = tmp_path / "records.json"
+    path.write_text('{"version":1,"observations":[],"forever":{}}')
+    result = trim_adsb_record_store(path, hex_values=["test"], dry_run=True)
+    assert result.observations_before == 0
+    assert not path.with_suffix(".sqlite3").exists()
+
+
+def test_invalid_configuration_uses_safe_defaults(monkeypatch):
+    monkeypatch.setenv("refreshTime", "nope")
+    monkeypatch.setenv("targetFPS", "-8")
+    monkeypatch.setenv("adsbFetchTimeout", "nan")
+    monkeypatch.setenv("TZ", "not-a-zone")
+    config = loadConfig()
+    assert config["refreshTime"] == 120
+    assert config["targetFPS"] == 0
+    assert config["adsb"]["fetchTimeout"] == 2
+    assert config["planeAlert"]["displayTimezone"] == "Europe/London"
+
+
+@pytest.mark.parametrize("mode", ["train", "adsb", "adsb-records", "plane-alert"])
+def test_all_modes_render_headless_on_two_screens(monkeypatch, mode):
+    import main
+    monkeypatch.setenv("headless", "True")
+    monkeypatch.setenv("dualScreen", "True")
+    monkeypatch.setenv("targetFPS", "0")
+    monkeypatch.setenv("transportModes", mode)
+    monkeypatch.setenv("transportModeCycleCount", "1")
+    monkeypatch.setenv("adsbEnabled", "False")
+    monkeypatch.setenv("planeAlertEnabled", "False")
+    monkeypatch.setenv("screenBlankHours", "")
+    monkeypatch.setenv("debug", "False")
+    monkeypatch.setattr(main, "ThreadPoolExecutor", ImmediateExecutor)
+    departure = {"aimed_departure_time": "12:00", "expected_departure_time": "On time",
+                 "destination_name": "Bristol", "calling_at_list": "Bath and Bristol", "platform": "3"}
+    monkeypatch.setattr(main, "loadData", lambda *a: ([departure] * 4, "Bath and Bristol", "Test"))
+    aircraft = parse_aircraft({"aircraft": [{"hex": "abc", "lat": 51, "lon": 0, "seen": 1}]},
+                             51, 0, 30, None, None, 1)
+    monkeypatch.setattr(main, "loadAdsbData", lambda *a: aircraft)
+    monkeypatch.setattr(main, "loadAdsbRecordsData", lambda *a: [AdsbRecordBoard("day", "Last 24 Hours", 0, [])])
+    monkeypatch.setattr(main, "loadPlaneAlertData", lambda *a: parse_plane_alerts(
+        [{"hex": "abc", "timestamp": "2026-07-01T12:00:00Z"}], None, 1))
+    calls = []
+    render = main.draw_cached_mode
+    def track(*args, **kwargs):
+        calls.append(args[4])
+        return render(*args, **kwargs)
+    monkeypatch.setattr(main, "draw_cached_mode", track)
+    main.main(max_frames=10)
+    assert mode in calls
+
+
+def test_cycle_mode_rotates_after_completed_entries_not_estimate(monkeypatch):
+    import main
+    from scroll_sync import ScrollCompletion
+
+    for key, value in {
+        "headless": "True", "dualScreen": "False", "targetFPS": "0",
+        "transportModes": "train,adsb,adsb-records,plane-alert",
+        "transportModeCycleCount": "1", "loopDepartureInterval": "1",
+        "scrollSpeed": "200", "screenBlankHours": "", "debug": "False",
+    }.items():
+        monkeypatch.setenv(key, value)
+    class Clock:
+        tick = 0
+        def monotonic(self):
+            self.tick += 1
+            return float(self.tick)
+        def sleep(self, _):
+            pass
+    monkeypatch.setattr(main, "time", Clock())
+    monkeypatch.setattr(main, "ThreadPoolExecutor", ImmediateExecutor)
+    dep = {"aimed_departure_time": "12:00", "expected_departure_time": "On time",
+           "destination_name": "Test", "platform": "1", "calling_at_list": "Test"}
+    monkeypatch.setattr(main, "loadData", lambda *a: ([dep, dep, dep], "Test", "Test"))
+    aircraft = parse_aircraft({"aircraft": [
+        {"hex": f"a{i}", "lat": 51, "lon": i / 100, "seen": 1}
+        for i in range(3)
+    ]}, 51, 0, 30, None, None, 3)
+    monkeypatch.setattr(main, "loadAdsbData", lambda *a: aircraft)
+    monkeypatch.setattr(main, "loadAdsbRecordsData",
+                        lambda *a: [AdsbRecordBoard("day", "Last 24 Hours", 0, [])])
+    monkeypatch.setattr(main, "loadPlaneAlertData", lambda *a: parse_plane_alerts(
+        [{"hex": "abc", "timestamp": "2026-07-01T12:00:00Z"}], None, 1))
+    class View:
+        def __init__(self, completion=None):
+            self.completion = completion
+        def refresh(self):
+            if self.completion:
+                self.completion.mark_cycle_complete()
+    monkeypatch.setattr(main, "drawStartup", lambda *a, **kw: View())
+    monkeypatch.setattr(main, "drawTransitionScreen", lambda *a, **kw: View())
+    visits = []
+    def fake_view(primary, secondary, width, height, mode, value, index, elapsed, fallback):
+        visits.append((mode, index))
+        completion = ScrollCompletion(main.mode_scroll_required_cycles(mode)) if mode != "train" and value else None
+        return View(completion), None, completion
+    monkeypatch.setattr(main, "draw_cached_mode", fake_view)
+    main.main(max_frames=30)
+    first_adsb = visits.index(("adsb", 0))
+    assert visits[first_adsb:first_adsb + 3] == [("adsb", 0), ("adsb", 1), ("adsb", 2)]
+    assert visits[first_adsb + 3][0] == "adsb-records"
+    assert ("plane-alert", 0) in visits
+
+
+def test_prefetch_uses_displayed_snapshot_and_stops_estimating_after_request(monkeypatch):
+    import main
+    from scroll_sync import ScrollCompletion
+
+    for key, value in {
+        "headless": "True", "dualScreen": "False", "targetFPS": "0",
+        "transportModes": "adsb,train", "transportModeCycleCount": "1",
+        "adsbRefreshTime": "1", "scrollSpeed": "30", "screenBlankHours": "",
+        "debug": "False", "performanceTiming": "False",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    class Clock:
+        now = 0.0
+
+        def monotonic(self):
+            self.now += 0.1
+            return self.now
+
+    class View:
+        def refresh(self):
+            pass
+
+    refreshed = []
+
+    def load_aircraft(*_):
+        latest = [f"snapshot-{len(refreshed)}"]
+        refreshed.append(latest)
+        return latest
+
+    estimates = []
+    prefetches = []
+
+    def estimate(mode, value, config):
+        estimates.append((value, len(prefetches)))
+        return 5
+
+    monkeypatch.setattr(main, "time", Clock())
+    monkeypatch.setattr(main, "ThreadPoolExecutor", ImmediateExecutor)
+    monkeypatch.setattr(main, "loadData", lambda *_: (False, False, "Test"))
+    monkeypatch.setattr(main, "loadAdsbData", load_aircraft)
+    monkeypatch.setattr(main, "drawStartup", lambda *args, **kwargs: View())
+    monkeypatch.setattr(main, "draw_cached_mode", lambda *_: (View(), None, ScrollCompletion()))
+    monkeypatch.setattr(main, "PREFETCH_LEAD_TIME_S", 0.0)
+    monkeypatch.setattr(main, "active_mode_limit_s", estimate)
+    monkeypatch.setattr(main, "prefetch_modes_for_next_cycle", lambda *args: prefetches.append(args))
+
+    main.main(max_frames=40)
+
+    assert len(refreshed) > 2
+    assert len(prefetches) == 1
+    assert len(estimates) > 1
+    assert all(value is refreshed[0] and request_count == 0 for value, request_count in estimates)

@@ -3,6 +3,7 @@ FROM python:3.12-alpine3.22 as builder
 RUN apk add --no-cache \
         freetype-dev \
         libjpeg-turbo-dev \
+        zlib-dev \
         gcc \
         musl-dev \
         linux-headers 
@@ -11,7 +12,7 @@ WORKDIR /usr/src/app
 
 # Install the required python packages, and save the compiled result to an output folder
 # This requires gcc/etc which is why we do it in the build image and save the result for the run image
-COPY requirements.txt .
+COPY requirements.txt requirements-common.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 FROM python:3.12-alpine3.22

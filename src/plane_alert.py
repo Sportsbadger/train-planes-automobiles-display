@@ -3,8 +3,11 @@ from __future__ import annotations
 import csv
 import io
 import json
-from dataclasses import dataclass
+import hashlib
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from heapq import nlargest
+from zoneinfo import ZoneInfo
 from typing import Any, Iterable, Mapping, Sequence
 from urllib.parse import SplitResult, parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -111,6 +114,9 @@ def fetch_plane_alert_json(
     source_url: str,
     timeout_s: float,
     user_agent: str,
+    *,
+    http=None,
+    decoder=None,
 ) -> Any:
     """Fetch Plane-Alert data from docker-planefence.
 
@@ -135,7 +141,7 @@ def fetch_plane_alert_json(
         "Accept-Language": "en-GB,en;q=0.9,en-US;q=0.8",
         "User-Agent": user_agent,
     }
-    response = requests.get(
+    response = (http or requests).get(
         ensure_plane_alert_api_url(source_url),
         headers=headers,
         timeout=timeout_s,
@@ -143,7 +149,7 @@ def fetch_plane_alert_json(
     response.raise_for_status()
 
     if hasattr(response, "text"):
-        return decode_plane_alert_response(
+        return (decoder or decode_plane_alert_response)(
             response.text,
             getattr(response, "status_code", None),
         )
@@ -152,6 +158,48 @@ def fetch_plane_alert_json(
         return response.json()
     except ValueError as err:
         raise PlaneAlertDataError("Plane-Alert response was not JSON") from err
+
+
+class PlaneAlertHistoryCache:
+    """Avoid re-decoding or re-parsing identical history responses."""
+    def __init__(self):
+        self.http = requests.Session()
+        self.digest = None
+        self.payload = None
+        self.parsed_key = None
+        self.parsed = None
+
+    def decode(self, text, status):
+        # Retain only reasonably sized decoded snapshots on the Pi Zero.
+        if len(text) > 2_000_000:
+            self.digest = self.payload = self.parsed_key = None
+            return decode_plane_alert_response(text, status)
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        if digest != self.digest:
+            payload = decode_plane_alert_response(text, status)
+            self.digest, self.payload = digest, payload
+            self.parsed_key = None
+        return self.payload
+
+    def load(self, config):
+        payload = fetch_plane_alert_json(
+            config["sourceUrl"], float(config["fetchTimeout"]), config["userAgent"],
+            http=self.http, decoder=self.decode,
+        )
+        key = (self.digest, config["displayCount"], config["maxAgeHours"],
+               config["timeOffsetHours"], config["displayTimezone"])
+        if self.digest is not None and config["maxAgeHours"] is None and key == self.parsed_key:
+            return self.parsed
+        self.parsed = parse_plane_alerts(
+            payload, config["maxAgeHours"], int(config["displayCount"]),
+            time_offset_hours=float(config["timeOffsetHours"]),
+            display_timezone=config["displayTimezone"],
+        )
+        self.parsed_key = key
+        return self.parsed
+
+    def close(self):
+        self.http.close()
 
 
 def ensure_plane_alert_api_url(source_url: str) -> str:
@@ -252,6 +300,7 @@ def parse_plane_alerts(
     limit: int,
     now: datetime | None = None,
     time_offset_hours: float = 0.0,
+    display_timezone: str | None = None,
 ) -> list[PlaneAlert]:
     """Parse, filter, de-duplicate, and sort Plane-Alert rows newest-first.
 
@@ -272,55 +321,30 @@ def parse_plane_alerts(
         return []
 
     records = _extract_records(payload)
-    parsed = [
-        _apply_time_offset(alert, time_offset_hours)
-        for alert in (_parse_record(record) for record in records)
+    parsed = _dedupe_alerts(
+        alert for alert in (_parse_record(record) for record in records)
         if alert is not None
-    ]
-    if not parsed:
-        return []
-
-    indexed_rows = [alert for alert in parsed if alert.index is not None]
-    sortable_rows = indexed_rows or parsed
-    filtered = [
-        alert
-        for alert in _dedupe_alerts(sortable_rows)
-        if _passes_age_filter(alert, max_age_hours, now)
-    ]
-    return sorted(filtered, key=_plane_alert_sort_key, reverse=True)[:limit]
-
-
-def _apply_time_offset(alert: PlaneAlert, offset_hours: float) -> PlaneAlert:
-    """Return a Plane-Alert row with its timestamp shifted by offset hours.
-
-    Args:
-        alert: Parsed Plane-Alert row.
-        offset_hours: Number of hours to add to the timestamp.
-
-    Returns:
-        Original row when no timestamp/offset applies, otherwise a copied row
-        with the adjusted timestamp.
-    """
-    if alert.timestamp is None or offset_hours == 0:
-        return alert
-    return PlaneAlert(
-        hex=alert.hex,
-        tail=alert.tail,
-        call=alert.call,
-        name=alert.name,
-        equipment=alert.equipment,
-        timestamp=alert.timestamp + timedelta(hours=offset_hours),
-        lat=alert.lat,
-        lon=alert.lon,
-        index=alert.index,
-        distance=alert.distance,
-        altitude=alert.altitude,
-        db_category=alert.db_category,
-        db_tag1=alert.db_tag1,
-        db_tag2=alert.db_tag2,
-        db_tag3=alert.db_tag3,
-        route=alert.route,
     )
+    indexed = any(alert.index is not None for alert in parsed)
+    filtered = (
+        alert for alert in parsed
+        if (not indexed or alert.index is not None)
+        and _passes_age_filter(alert, max_age_hours, now)
+    )
+    latest = nlargest(limit, filtered, key=_plane_alert_sort_key)
+    zone = ZoneInfo(display_timezone) if display_timezone else timezone.utc
+    result = []
+    for alert in latest:
+        if alert.timestamp is None:
+            result.append(alert)
+            continue
+        timestamp = alert.timestamp.astimezone(zone) + timedelta(hours=time_offset_hours)
+        # Retain the original public parser result type for callers that have
+        # not opted into timezone-aware display timestamps.
+        if display_timezone is None:
+            timestamp = timestamp.replace(tzinfo=None)
+        result.append(replace(alert, timestamp=timestamp))
+    return result
 
 
 def select_plane_alert_scroll_alerts(
@@ -641,6 +665,10 @@ def _extract_records(payload: Any) -> list[Any]:
         if isinstance(value, list):
             return value
 
+    # A one-line NDJSON response is also a valid single JSON object.
+    if any(key in payload for field in ("hex", "tail", "call") for key in FIELD_ALIASES[field]):
+        return [payload]
+
     if all(isinstance(value, Mapping) for value in payload.values()):
         return list(payload.values())
 
@@ -712,8 +740,8 @@ def _parse_sequence(item: Sequence[Any]) -> PlaneAlert | None:
 
 def _plane_alert_sort_key(alert: PlaneAlert) -> tuple[int, int, datetime]:
     if alert.index is not None:
-        return (1, alert.index, alert.timestamp or datetime.min)
-    return (0, 0, alert.timestamp or datetime.min)
+        return (1, alert.index, alert.timestamp or datetime.min.replace(tzinfo=timezone.utc))
+    return (0, 0, alert.timestamp or datetime.min.replace(tzinfo=timezone.utc))
 
 
 def _dedupe_alerts(alerts: Iterable[PlaneAlert]) -> list[PlaneAlert]:
@@ -768,7 +796,9 @@ def _passes_age_filter(
 ) -> bool:
     if max_age_hours is None or alert.timestamp is None:
         return True
-    comparison_now = (now or datetime.now()).replace(tzinfo=None)
+    comparison_now = now or datetime.now(timezone.utc)
+    if comparison_now.tzinfo is None:
+        comparison_now = comparison_now.replace(tzinfo=timezone.utc)
     return comparison_now - alert.timestamp <= timedelta(hours=max_age_hours)
 
 
@@ -780,14 +810,13 @@ def _parse_timestamp(value: str) -> datetime | None:
 
     for date_format in TIMESTAMP_FORMATS:
         try:
-            return datetime.strptime(value, date_format)
+            return datetime.strptime(value, date_format).replace(tzinfo=timezone.utc)
         except ValueError:
             continue
 
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(
-            tzinfo=None,
-        )
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
     except ValueError:
         return None
 
@@ -800,9 +829,7 @@ def _parse_unix_timestamp(value: str) -> datetime | None:
     if timestamp > 9_999_999_999:
         timestamp //= 1000
     try:
-        return datetime.fromtimestamp(timestamp, tz=timezone.utc).replace(
-            tzinfo=None,
-        )
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc)
     except (OSError, OverflowError, ValueError):
         return None
 

@@ -1,2 +1,5 @@
 ._DS_Store
 src/__pycache__
+tests/__pycache__/
+.pytest_cache/
+.venv/

@@ -1,11 +1,17 @@
 # Project handover — Train, Planes and Automobiles Display
 
-**Updated:** 2026-12-06  
+**Updated:** 2026-12-07
 **Repository:** https://github.com/Sportsbadger/train-planes-automobiles-display  
 **Working branch:** `Main4` (default; note the capital M)  
 **Baseline before this change:** `0712cff71c644f94a7a9fcf2f622c018d394b2d8`, merged PR #38.
 
 This is the starting point for a future developer or AI session. Read this file, the [configuration guide](docs/04-configuration.md), and [CODE_REVIEW.md](CODE_REVIEW.md) before making changes. Treat the source and current Balena release as authoritative; do not assume the deployed code always matches GitHub HEAD.
+
+## Latest upgrade: v0.7.0
+
+See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the reliability/performance upgrade and verification checklist. The user approved priorities 1–6, 8–14, 16, 18–24 from the backlog, and explicitly deferred 7, 15 and 17. The original Zero-to-Zero-2-W intermittent screen blanking was traced to a poor ground solder joint and resolved by re-soldering; it was not a software crash.
+
+Important migration: the existing JSON records setting now resolves to a sibling SQLite file, with one-time import. Keep the legacy JSON and back up the new database off-device. Do not change the existing /data volume mount without checking persistence. Set `planeAlertTimeOffset=0` with `TZ=Europe/London` for automatic UK daylight-saving handling. The new CI performs Python tests and ARMv6/ARM64 container builds without deploying. The merged release and actual Balena deployment must be verified separately.
 
 ## What the application does
 
@@ -57,8 +63,8 @@ planeAlertTimeOffset=0
 ```
 
 - `scrollSpeed` is new in this change: pixels per second, default 50, recommended trial 30. It is independent of `targetFPS`. Clamped to 1–200; malformed or non-finite values default to 50. The original nominal scroll rate is preserved at 50. The value applies to both horizontal text and vertical train transitions. Lower FPS can mean visually less smooth movement, not slower intended motion.
-- `transportModeCycleCount=1` takes precedence over the duration setting. Aircraft and Plane-Alert details scroll twice, statistics once. Train runs use twice the configured cycle count. See the backlog for the distinction between the existing time-based estimate and exact cycle counting.
-- `planeAlertTimeOffset=0` is the current winter setting if the source emits UTC; adjust only after verifying source timestamp semantics. Automatic DST handling is a known improvement.
+- `transportModeCycleCount=1` takes precedence over the duration setting. Aircraft and Plane-Alert details scroll twice, statistics once. Train runs use twice the configured cycle count. v0.7.0 counts completed entries/pages rather than estimating cycle duration.
+- `planeAlertTimeOffset=0` is the recommended setting year-round if the source emits UTC. Timezone conversion is automatic; a nonzero value is an additional manual correction.
 - `apiKey`, `departureStation`, `adsbSourceUrl`, `adsbHomeLat`, `adsbHomeLon` and `planeAlertSourceUrl` must be configured privately for the installation. Direct Plane-Alert URL: `http://<receiver>:8083/cgi/stream.sh?mode=plane-alert&date=all`; ADS-B URL: `http://<receiver>/readsb/data/aircraft.json`.
 
 ## Source map
@@ -70,7 +76,8 @@ planeAlertTimeOffset=0
 | `src/scroll_sync.py` | Pure time-based scroll geometry, motion, completion counts, and train-loop frame calculation. |
 | `src/departure_loop.py`, `src/trains.py`, `src/open.py` | Secondary train entries, NRE SOAP parsing and operating hours. |
 | `src/adsb.py` | Aircraft fetch/parse, filters, route enrichment, formatters and templates. |
-| `src/adsb_records.py`, `src/trim_adsb_records.py` | JSON store, rolling/all-time records, paging and administrative trim command. |
+| `src/adsb_records.py`, `src/trim_adsb_records.py` | Migrates legacy JSON to transactional SQLite, rolling/all-time records, paging, trim and backup commands. |
+| `src/data_sources.py`, `src/route_cache.py`, `src/display_runtime.py` | Background source adapters, asynchronous route cache, cycle/metadata/frame helpers. |
 | `src/plane_alert.py` | Source URL normalization, JSON/NDJSON/CSV decoding, latest alert selection and templates. |
 | `src/refresh_cache.py`, `src/transport_modes.py`, `src/bitmap_cache.py` | Background caches, mode transitions, bitmap LRU. |
 | `src/images/transitions/`, `src/fonts/` | Packaged images and fonts. Must remain present in the container. |
@@ -83,11 +90,11 @@ Obtain the current source, create a feature branch from the latest `Main4`, and 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install pytest Pillow requests xmltodict
+python -m pip install pytest -r requirements-common.txt
 PYTHONPATH=src python -m pytest -q
 ```
 
-The application image uses Python 3.12. The independent Python tests workflow checks PRs without deploying. The inherited legacy deployment workflow targets `main` and needs reviewing before relying on it for this fork. See `CODE_REVIEW.md` for the release/CI risks. For actual deployment, use the operator's existing Balena CLI/dashboard workflow, verify the intended fleet and device release, and do not expose the API key. Do not deploy directly from an unreviewed PR.
+The application image uses Python 3.12. The independent Python tests workflow and ARMv6/ARM64 container build checks run on PRs without deploying. For actual deployment, use the operator's existing Balena CLI/dashboard workflow, verify the intended fleet and device release, and do not expose the API key. Do not deploy directly from an unreviewed PR.
 
 ### Scroll-speed acceptance checklist
 
@@ -99,7 +106,7 @@ The application image uses Python 3.12. The independent Python tests workflow ch
 
 ## Current development status
 
-- Latest baseline was fetched directly from GitHub at the commit above. The new scroll implementation, configuration entry, tests and docs are the intended change; no separate board model switch is needed.
-- Local syntax checks and 13 dependency-free scroll/Balena checks passed. Full pytest passed in [GitHub Actions on Python 3.12](https://github.com/Sportsbadger/train-planes-automobiles-display/actions/runs/47711671456): **108 passed**. Physical OLED acceptance is still required before declaring the deployed display validated.
-- The static full code review is recorded in `CODE_REVIEW.md`, prioritized by severity/benefit. The next sensible work is the reliability backlog (train API timeout/parser, cache failure semantics, exact mode cycle accounting and duplicate prefetch), followed by profiling CPU and persistent store I/O.
-- No production deployment is included in this change. Verify release status rather than assuming a merge deploys to Balena.
+- PRs #41 and #42 are merged into the baseline of v0.7.0. No separate Pi model selector is needed.
+- v0.7.0 implements the user-selected reliability, performance, freshness, backup and maintainability items. The original review and updated status are in `CODE_REVIEW.md`.
+- The Python 3.12 local suite covers both single and dual headless displays, data failures and full mode rotation. ARM container builds and physical OLED acceptance are separate gates.
+- No production deployment is included. Review the PR, back up existing records and verify the release in Balena rather than assuming a merge deploys.

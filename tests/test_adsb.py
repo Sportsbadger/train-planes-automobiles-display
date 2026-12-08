@@ -343,7 +343,7 @@ def test_aircraft_template_text_renders_configurable_fields():
 
 def test_aircraft_template_text_blanks_unknown_variables():
     aircraft = parse_aircraft(
-        {"aircraft": [{"hex": "abc123", "lat": 51.5, "lon": -0.1}]},
+        {"aircraft": [{"hex": "abc123", "lat": 51.5, "lon": -0.1, "seen": 0}]},
         home_lat=51.5,
         home_lon=-0.1,
         max_age_s=30,
@@ -360,7 +360,7 @@ def test_aircraft_template_text_blanks_unknown_variables():
 
 def test_aircraft_template_text_only_builds_requested_fields(monkeypatch):
     aircraft = parse_aircraft(
-        {"aircraft": [{"hex": "abc123", "lat": 51.5, "lon": -0.1}]},
+        {"aircraft": [{"hex": "abc123", "lat": 51.5, "lon": -0.1, "seen": 0}]},
         home_lat=51.5,
         home_lon=-0.1,
         max_age_s=30,

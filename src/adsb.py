@@ -81,6 +81,8 @@ def fetch_aircraft_json(
     source_url: str,
     timeout_s: float,
     user_agent: str,
+    *,
+    http=None,
 ) -> Mapping[str, Any]:
     """Fetch aircraft JSON from a readsb/tar1090 endpoint.
 
@@ -97,7 +99,7 @@ def fetch_aircraft_json(
         AdsbDataError: If the response is not a JSON object.
     """
     headers = {"User-Agent": user_agent}
-    response = requests.get(source_url, headers=headers, timeout=timeout_s)
+    response = (http or requests).get(source_url, headers=headers, timeout=timeout_s)
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, Mapping):
@@ -110,6 +112,8 @@ def fetch_route_lookup_json(
     aircraft: list[AdsbAircraft],
     timeout_s: float,
     user_agent: str,
+    *,
+    http=None,
 ) -> Any:
     """Fetch route data from a tar1090-compatible routeset endpoint.
 
@@ -143,7 +147,7 @@ def fetch_route_lookup_json(
         "Content-Type": "application/json",
         "User-Agent": user_agent,
     }
-    response = requests.post(
+    response = (http or requests).post(
         route_url,
         headers=headers,
         json={"planes": planes},
@@ -755,6 +759,13 @@ def _parse_aircraft_item(
     if not hex_value:
         return None
 
+    # Prefer position age, falling back to message age for older readsb feeds.
+    position_age = _optional_float(item.get("seen_pos"))
+    if position_age is None:
+        position_age = _optional_float(item.get("seen"))
+    if position_age is None:
+        return None
+
     distance_nm = distance_between_nm(home_lat, home_lon, lat, lon)
     bearing_deg = bearing_between_deg(home_lat, home_lon, lat, lon)
 
@@ -775,7 +786,7 @@ def _parse_aircraft_item(
         aircraft_type=_clean_text(item.get("t")),
         registration=_clean_text(item.get("r")),
         description=_clean_text(item.get("desc")),
-        seen_seconds=_optional_float(item.get("seen")) or 0.0,
+        seen_seconds=position_age,
     )
 
 

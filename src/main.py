@@ -9,37 +9,24 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from PIL import ImageFont, Image, ImageDraw
 
-from trains import loadDeparturesForStation
 from adsb import (
     AdsbAircraft,
-    AdsbDataError,
-    AdsbRouteDataError,
     build_aircraft_template_text,
-    enrich_aircraft_routes,
-    fetch_aircraft_json,
-    fetch_route_lookup_json,
-    parse_aircraft,
     select_featured_aircraft_index,
     select_secondary_aircraft_display_rows,
 )
 from adsb_records import (
     AdsbRecordBoard,
-    AdsbRecordStoreError,
     build_record_summary_text,
-    filter_record_boards,
     format_record_line,
-    load_adsb_record_boards,
     record_mode_entry_count,
     select_record_display_page,
-    update_adsb_record_store,
 )
 from config import loadConfig
 from plane_alert import (
     PlaneAlert,
-    PlaneAlertDataError,
+    PlaneAlertHistoryCache,
     build_plane_alert_template_text,
-    fetch_plane_alert_json,
-    parse_plane_alerts,
     select_featured_plane_alert_index,
     select_secondary_plane_alert_display_rows,
 )
@@ -63,6 +50,13 @@ from transport_modes import (
 )
 from refresh_cache import AsyncRefreshCache
 from bitmap_cache import BitmapTextCache
+from display_runtime import (
+    DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished,
+    deduplicate_display, log_operation_timing,
+)
+from route_cache import RouteCache
+from data_sources import loadData, loadAdsbData, loadAdsbRecordsData, loadPlaneAlertData
+from oled import FastSSD1322
 from scroll_sync import (
     SCROLL_REQUIRED_CYCLES,
     DETAIL_SCROLL_PAUSE_S,
@@ -73,8 +67,6 @@ from scroll_sync import (
     departure_loop_frame,
     mode_scroll_required_cycles,
 )
-
-import RPi.GPIO as GPIO
 
 from luma.core.interface.serial import spi, noop
 from luma.core.render import canvas
@@ -151,25 +143,15 @@ def renderCallingAt(draw, *_):
 
 
 bitmapRenderCache = BitmapTextCache(max_entries=512)
+clockRenderCache = BitmapTextCache(max_entries=128, max_bytes=256 * 1024)
 
 
 def cachedBitmapText(text, font):
     return bitmapRenderCache.get(text, font)
 
 
-pixelsLeft = 1
-pixelsUp = 0
-hasElevated = 0
-pauseCount = 0
-loopPixelsUp = 0
-loopPauseCount = 0
-loopHasElevated = 0
-adsbLoopPixelsUp = 0
-adsbLoopPauseCount = 0
-adsbLoopHasElevated = 0
 CACHE_REFRESH_CHECK_INTERVAL_S = 1.0
-# ADS-B can spend up to six seconds in sequential aircraft and route requests.
-# Leave additional time for parsing and record-store persistence before rendering.
+# Leave time for fetching and record-store persistence before rendering.
 PREFETCH_LEAD_TIME_S = 10.0
 PLANE_ENTRY_SCROLL_MULTIPLIER = 2.0
 STATIC_SNAPSHOT_INTERVAL_S = 60.0
@@ -177,6 +159,8 @@ SCROLL_SNAPSHOT_INTERVAL_S = 0.02
 TRAIN_LOOP_BLOCK_HEIGHT = 24
 # A single timestamp shared by every hotspot on both displays in a frame.
 render_frame_time = time.monotonic()
+train_loop_elapsed = 0.0
+mode_metadata = ModeMetadataCache()
 SCROLL_SYNCED_MODES = {"adsb", "adsb-records", "plane-alert"}
 
 
@@ -186,6 +170,10 @@ def mode_entry_interval_s(
     value: Any | None = None,
 ) -> float:
     """Return seconds to keep a mode entry active before advancing."""
+    return mode_metadata.get(mode, app_config, value, _calculate_mode_entry_interval)
+
+
+def _calculate_mode_entry_interval(mode, app_config, value):
     base_interval = max(1.0, float(app_config["loopDepartureInterval"]))
     if mode in {"adsb", "plane-alert"}:
         base_interval *= PLANE_ENTRY_SCROLL_MULTIPLIER
@@ -290,10 +278,14 @@ def mode_entry_count(
     if not isinstance(departures, list):
         return 1
     loop_departure_count = int(app_config["loopDepartureCount"])
-    visible_loop_departures = min(
-        max(len(departures) - 1, 0),
-        loop_departure_count,
-    )
+    platforms = [app_config["journey"]["screen1Platform"]]
+    if app_config["dualScreen"]:
+        platforms.append(app_config["journey"]["screen2Platform"])
+    counts = [
+        sum(1 for departure in departures if not platform or departure.get("platform") == platform)
+        for platform in platforms
+    ]
+    visible_loop_departures = min(max(max(counts) - 1, 0), loop_departure_count)
     return max(1, (visible_loop_departures + 1) // 2)
 
 
@@ -301,6 +293,7 @@ def renderStations(
     stations,
     initial_pause_s=TRAIN_SCROLL_PAUSE_S,
     completion: ScrollCompletion | None = None,
+    timing: DisplayTiming | None = None,
 ):
     txt_width, txt_height, bitmap = cachedBitmapText(stations, font)
     motion = ScrollMotion(
@@ -310,6 +303,8 @@ def renderStations(
 
     def drawText(draw, *_):
         position = motion.sample(render_frame_time)
+        if timing is not None:
+            timing.scroll_sample(motion, position)
         if position is not None:
             draw.bitmap(position, bitmap, fill="yellow")
 
@@ -320,9 +315,9 @@ def renderTime(draw, width, *_):
     rawTime = datetime.now().time()
     hour, minute, second = str(rawTime).split('.')[0].split(':')
 
-    w1, _, HMBitmap = cachedBitmapText("{}:{}".format(hour, minute), fontBoldLarge)
-    w2, _, _ = cachedBitmapText(':00', fontBoldTall)
-    _, _, SBitmap = cachedBitmapText(':{}'.format(second), fontBoldTall)
+    w1, _, HMBitmap = clockRenderCache.get("{}:{}".format(hour, minute), fontBoldLarge)
+    w2, _, _ = clockRenderCache.get(':00', fontBoldTall)
+    _, _, SBitmap = clockRenderCache.get(':{}'.format(second), fontBoldTall)
 
     draw.bitmap(((width - w1 - w2) / 2, 0), HMBitmap, fill="yellow")
     draw.bitmap((((width - w1 - w2) / 2) + w1, 5), SBitmap, fill="yellow")
@@ -413,136 +408,6 @@ def renderDots(draw, *_):
     draw.text((0, 0), text=text, font=fontBold, fill="yellow")
 
 
-def loadData(apiConfig, journeyConfig, config):
-    runHours = []
-    if config['hoursPattern'].match(apiConfig['operatingHours']):
-        runHours = [int(x) for x in apiConfig['operatingHours'].split('-')]
-
-    if len(runHours) == 2 and isRun(runHours[0], runHours[1]) is False:
-        return False, False, journeyConfig['outOfHoursName']
-
-    # set rows to 10 (max allowed) to get as many departure as poss
-    # leaving as a variable so this can be updated if the API does
-    rows = "10"
-
-    try:
-        departures, stationName = loadDeparturesForStation(
-            journeyConfig, apiConfig["apiKey"], rows)
-
-        if departures is None:
-            return False, False, stationName
-
-        firstDepartureDestinations = departures[0]["calling_at_list"]
-        return departures, firstDepartureDestinations, stationName
-    except requests.RequestException as err:
-        print("Error: Failed to fetch data from OpenLDBWS")
-        print(err.__context__)
-        return False, False, journeyConfig['outOfHoursName']
-
-
-
-def loadPlaneAlertData(planeAlertConfig: dict[str, Any]):
-    if not planeAlertConfig["enabled"]:
-        return False
-
-    try:
-        payload = fetch_plane_alert_json(
-            planeAlertConfig["sourceUrl"],
-            float(planeAlertConfig["fetchTimeout"]),
-            planeAlertConfig["userAgent"],
-        )
-        return parse_plane_alerts(
-            payload,
-            planeAlertConfig["maxAgeHours"],
-            int(planeAlertConfig["displayCount"]),
-            time_offset_hours=float(planeAlertConfig["timeOffsetHours"]),
-        )
-    except requests.Timeout as err:
-        print("Error: Failed to fetch Plane-Alert data before timeout")
-        print(
-            "Increase planeAlertFetchTimeout if the Plane-Alert history "
-            "query is slow, or narrow the timestamp regex. URL: "
-            f"{planeAlertConfig['sourceUrl']}"
-        )
-        print(err)
-        return False
-    except requests.RequestException as err:
-        print("Error: Failed to fetch Plane-Alert data")
-        print(err)
-        return False
-    except PlaneAlertDataError as err:
-        print(f"Error: Failed to parse Plane-Alert data: {err}")
-        return False
-
-
-def loadAdsbData(adsbConfig):
-    if not adsbConfig["enabled"]:
-        return False
-    if adsbConfig["homeLat"] is None or adsbConfig["homeLon"] is None:
-        print("Error: Please configure adsbHomeLat and adsbHomeLon")
-        return False
-
-    try:
-        payload = fetch_aircraft_json(
-            adsbConfig["sourceUrl"],
-            float(adsbConfig["fetchTimeout"]),
-            adsbConfig["userAgent"],
-        )
-        aircraft = parse_aircraft(
-            payload,
-            float(adsbConfig["homeLat"]),
-            float(adsbConfig["homeLon"]),
-            float(adsbConfig["maxAgeSeconds"]),
-            adsbConfig["maxDistanceNm"],
-            adsbConfig["minAltitudeFt"],
-            int(adsbConfig["displayCount"]),
-        )
-        if adsbConfig["routeLookupEnabled"] and aircraft:
-            try:
-                route_payload = fetch_route_lookup_json(
-                    adsbConfig["routeApiUrl"],
-                    aircraft,
-                    float(adsbConfig["routeFetchTimeout"]),
-                    adsbConfig["userAgent"],
-                )
-                aircraft = enrich_aircraft_routes(
-                    aircraft,
-                    route_payload,
-                    adsbConfig["routeDisplay"],
-                )
-            except requests.RequestException as err:
-                print("Warning: Failed to fetch ADS-B route data")
-                print(err)
-            except AdsbRouteDataError as err:
-                print(f"Warning: Failed to parse ADS-B route data: {err}")
-
-        try:
-            update_adsb_record_store(
-                Path(adsbConfig["recordsStorePath"]),
-                aircraft,
-            )
-        except AdsbRecordStoreError as err:
-            print(f"Warning: Failed to update ADS-B records: {err}")
-        return aircraft
-    except requests.RequestException as err:
-        print("Error: Failed to fetch ADS-B data")
-        print(err)
-        return False
-    except AdsbDataError as err:
-        print(f"Error: Failed to parse ADS-B data: {err}")
-        return False
-
-
-def loadAdsbRecordsData(adsbConfig: dict[str, Any]) -> list[AdsbRecordBoard] | bool:
-    """Load persisted ADS-B record boards for display."""
-    if not adsbConfig["enabled"]:
-        return False
-    try:
-        boards = load_adsb_record_boards(Path(adsbConfig["recordsStorePath"]))
-        return filter_record_boards(boards, adsbConfig["recordsWindows"])
-    except AdsbRecordStoreError as err:
-        print(f"Error: Failed to load ADS-B records: {err}")
-        return False
 
 def drawStartup(device, width, height):
     virtualViewport = viewport(device, width=width, height=height)
@@ -628,7 +493,6 @@ def drawDebugScreen(device, width, height, screen="1", showTime=False):
 
 
 def drawBlankSignage(device, width, height, departureStation):
-    global stationRenderCount, pauseCount, loopPixelsUp, loopPauseCount, loopHasElevated
 
     welcomeSize = int(fontBold.getlength("Welcome to"))
     stationSize = int(fontBold.getlength(departureStation))
@@ -718,7 +582,6 @@ def platform_filter(departureData, platformNumber, station):
 
 
 def drawSignage(device, width, height, data):
-    global stationRenderCount, pauseCount
 
     virtualViewport = viewport(device, width=width, height=height)
 
@@ -752,7 +615,8 @@ def drawSignage(device, width, height, data):
     rowOneC = snapshot(pw, 10, renderPlatform(departures[0]), interval=config["refreshTime"])
     rowTwoA = snapshot(callingWidth, 10, renderCallingAt, interval=config["refreshTime"])
     rowTwoB = snapshot(width - callingWidth, 10,
-                       renderStations(firstDepartureDestinations), interval=0.02)
+                       renderStations(firstDepartureDestinations,
+                                      timing=getattr(device, "scroll_timing", None)), interval=0.02)
 
     loop_state = build_loop_state(
         departures,
@@ -763,20 +627,6 @@ def drawSignage(device, width, height, data):
     loop_row_gap = 12
     loop_block_height = TRAIN_LOOP_BLOCK_HEIGHT
     loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
-
-    def get_loop_render_state() -> tuple[list[tuple[int, dict[str, str]]], list[tuple[int, dict[str, str]]], int]:
-        current_index, next_index, pixel_offset = departure_loop_frame(
-            render_frame_time - loop_state.last_update,
-            len(loop_state.departures),
-            float(config["loopDepartureInterval"]),
-            loop_block_height,
-            config["scrollSpeed"],
-        )
-        return (
-            get_looped_departures(loop_state.departures, current_index),
-            get_looped_departures(loop_state.departures, next_index),
-            pixel_offset,
-        )
 
     def draw_loop_destination(
         draw: ImageDraw.ImageDraw,
@@ -829,51 +679,43 @@ def drawSignage(device, width, height, data):
         _, _, bitmap = cachedBitmapText(platform, font)
         draw.bitmap((0, y_offset), bitmap, fill="yellow")
 
-    def render_loop_block(
-        renderer: Callable[[ImageDraw.ImageDraw, int, dict[str, str], int, int], None],
-    ) -> Callable[..., None]:
-        def drawText(draw: ImageDraw.ImageDraw, width: int, *_: Any) -> None:
-            current, upcoming, pixel_offset = get_loop_render_state()
-            current_offset = -pixel_offset
-            next_offset = loop_block_height + current_offset
-            for idx, (position, departure) in enumerate(current):
-                renderer(draw, current_offset + (idx * loop_row_gap), departure, position, width)
-            for idx, (position, departure) in enumerate(upcoming):
-                renderer(draw, next_offset + (idx * loop_row_gap), departure, position, width)
-
-        return drawText
-
     if len(loop_state.departures) > 0:
-        rowThreeA = snapshot(
-            width - w - pw,
-            loop_block_height,
-            render_loop_block(draw_loop_destination),
-            interval=loop_frame_interval,
-        )
-        rowThreeB = snapshot(
-            w,
-            loop_block_height,
-            render_loop_block(draw_loop_status),
-            interval=loop_frame_interval,
-        )
-        rowThreeC = snapshot(
-            pw,
-            loop_block_height,
-            render_loop_block(draw_loop_platform),
-            interval=loop_frame_interval,
-        )
+        # Render each pair once, clipping the individual columns before
+        # composing them into one scrolling bitmap.
+        pages = []
+        columns = [
+            (0, width - w - pw, draw_loop_destination),
+            (width - w - pw, pw, draw_loop_platform),
+            (width - w, w, draw_loop_status),
+        ]
+        for index in range(0, len(loop_state.departures), 2):
+            page = Image.new("L", (width, loop_block_height))
+            departures_for_pair = get_looped_departures(loop_state.departures, index)
+            for x, column_width, renderer in columns:
+                column = Image.new("L", (column_width, loop_block_height))
+                column_draw = ImageDraw.Draw(column)
+                for row, (position, departure) in enumerate(departures_for_pair):
+                    renderer(column_draw, row * loop_row_gap, departure, position, column_width)
+                page.paste(column, (x, 0))
+            pages.append(page)
+
+        def render_loop_page(draw, *_):
+            current, upcoming, offset = departure_loop_frame(
+                train_loop_elapsed, len(loop_state.departures),
+                float(config["loopDepartureInterval"]), loop_block_height,
+                config["scrollSpeed"],
+            )
+            draw.bitmap((0, -offset), pages[current // 2], fill="yellow")
+            draw.bitmap((0, loop_block_height - offset), pages[upcoming // 2], fill="yellow")
+
+        rowThree = snapshot(width, loop_block_height, render_loop_page,
+                            interval=loop_frame_interval)
 
     rowTime = snapshot(width, 14, renderTime, interval=0.1)
 
     if len(virtualViewport._hotspots) > 0:
         for vhotspot, xy in virtualViewport._hotspots:
             virtualViewport.remove_hotspot(vhotspot, xy)
-
-    stationRenderCount = 0
-    pauseCount = 0
-    loopPixelsUp = 0
-    loopPauseCount = 0
-    loopHasElevated = 0
 
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowOneB, (width - w, 0))
@@ -882,9 +724,7 @@ def drawSignage(device, width, height, data):
     virtualViewport.add_hotspot(rowTwoB, (callingWidth, 12))
 
     if len(loop_state.departures) > 0:
-        virtualViewport.add_hotspot(rowThreeA, (0, 24))
-        virtualViewport.add_hotspot(rowThreeB, (width - w, 24))
-        virtualViewport.add_hotspot(rowThreeC, (width - w - pw, 24))
+        virtualViewport.add_hotspot(rowThree, (0, 24))
 
     virtualViewport.add_hotspot(rowTime, (0, 50))
 
@@ -931,9 +771,6 @@ def drawAdsbSignage(
     entry_index: int | None = None,
     scroll_completion: ScrollCompletion | None = None,
 ) -> Any:
-    global stationRenderCount, pauseCount
-    global adsbLoopPixelsUp, adsbLoopPauseCount, adsbLoopHasElevated
-
     if len(aircraft) == 0:
         return drawBlankSignage(
             device,
@@ -995,6 +832,7 @@ def drawAdsbSignage(
             scroll_text,
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
+            timing=getattr(device, "scroll_timing", None),
         ),
         interval=loop_frame_interval,
     )
@@ -1073,12 +911,6 @@ def drawAdsbSignage(
         for vhotspot, xy in virtualViewport._hotspots:
             virtualViewport.remove_hotspot(vhotspot, xy)
 
-    stationRenderCount = 0
-    pauseCount = 0
-    adsbLoopPixelsUp = 0
-    adsbLoopPauseCount = 0
-    adsbLoopHasElevated = 0
-
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
@@ -1148,6 +980,7 @@ def drawAdsbRecordsSignage(
             scroll_text,
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
+            timing=getattr(device, "scroll_timing", None),
         ),
         interval=loop_frame_interval,
     )
@@ -1235,8 +1068,6 @@ def drawPlaneAlertSignage(
     entry_index: int | None = None,
     scroll_completion: ScrollCompletion | None = None,
 ) -> Any:
-    global stationRenderCount, pauseCount
-
     if len(alerts) == 0:
         return drawBlankSignage(
             device,
@@ -1298,6 +1129,7 @@ def drawPlaneAlertSignage(
             scroll_text,
             initial_pause_s=DETAIL_SCROLL_PAUSE_S,
             completion=scroll_completion,
+            timing=getattr(device, "scroll_timing", None),
         ),
         interval=loop_frame_interval,
     )
@@ -1379,9 +1211,6 @@ def drawPlaneAlertSignage(
         for vhotspot, xy in virtualViewport._hotspots:
             virtualViewport.remove_hotspot(vhotspot, xy)
 
-    stationRenderCount = 0
-    pauseCount = 0
-
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
@@ -1407,11 +1236,10 @@ def getIp():
     return IP
 
 def getVersionNumber():
-    version_file = open('VERSION', 'r')
-    return version_file.read()
+    return (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
 
 def getVersionDate():
-    modification_timestamp = os.path.getmtime('VERSION')
+    modification_timestamp = (Path(__file__).resolve().parent.parent / "VERSION").stat().st_mtime
 
     # Convert the timestamp to a readable datetime object
     return datetime.fromtimestamp(modification_timestamp).strftime('%d %b %Y')
@@ -1472,12 +1300,13 @@ def draw_cached_train_signage(
     train_data: Any,
 ) -> tuple[Any, Any]:
     """Build train viewports from cached train data without network I/O."""
-    if train_data is None:
+    if train_data is None or train_data is False:
+        message = "Loading trains" if train_data is None else "Trains unavailable"
         primary = drawBlankSignage(
             primary_device,
             width=width,
             height=height,
-            departureStation="Loading trains",
+            departureStation=message,
         )
         secondary = None
         if config['dualScreen']:
@@ -1485,7 +1314,7 @@ def draw_cached_train_signage(
                 secondary_device,
                 width=width,
                 height=height,
-                departureStation="Loading trains",
+                departureStation=message,
             )
         return primary, secondary
 
@@ -1534,495 +1363,405 @@ def draw_cached_train_signage(
         )
     return primary, secondary
 
-try:
-    print('Starting Train Departure Display v' + getVersionNumber())
-    config = loadConfig()
-    if config['headless']:
-        print('Headless mode, running main loop without serial comms')
-        serial = noop()
-    else:
-        GPIO.setwarnings(False)
-        serial = spi(port=0)
-        
-    device = ssd1322(serial, mode="1", rotate=config['screenRotation'])
+def draw_cached_mode(primary, secondary, width, height, mode, value, entry_index, elapsed, fallback):
+    """Select and build the view for a cache snapshot; never perform network I/O."""
+    if mode == "train" or (value is False and config["transport"]["fallbackMode"] == "train"):
+        first, second = draw_cached_train_signage(primary, secondary, width, height,
+                                                  value if mode == "train" else fallback)
+        return first, second, None
 
-    if config['dualScreen']:
-        serial1 = spi(port=1, gpio_DC=5, gpio_RST=6)
-        device1 = ssd1322(serial1, mode="1", rotate=config['screenRotation'])
-    font = makeFont("Dot Matrix Regular.ttf", 10)
-    fontBold = makeFont("Dot Matrix Bold.ttf", 10)
-    fontBoldTall = makeFont("Dot Matrix Bold Tall.ttf", 10)
-    fontBoldLarge = makeFont("Dot Matrix Bold.ttf", 20)
+    labels = {"adsb": "ADS-B", "adsb-records": "ADS-B records", "plane-alert": "Plane-Alert"}
+    if value is None or value is False:
+        label = f"Loading {labels[mode]}" if value is None else f"{labels[mode]} unavailable"
+        first = drawBlankSignage(primary, width, height, label)
+        second = drawBlankSignage(secondary, width, height, label) if secondary is not None else None
+        return first, second, None
 
-    widgetWidth = 256
-    widgetHeight = 64
+    renderer = {"adsb": drawAdsbSignage, "adsb-records": drawAdsbRecordsSignage,
+                "plane-alert": drawPlaneAlertSignage}[mode]
+    completion = ScrollCompletion(mode_scroll_required_cycles(mode)) if value else None
+    first = renderer(primary, width, height, value, mode_elapsed_s=elapsed,
+                     entry_index=entry_index, scroll_completion=completion)
+    second = renderer(secondary, width, height, value, mode_elapsed_s=elapsed,
+                      entry_index=entry_index) if secondary is not None else None
+    return first, second, completion
 
-    stationRenderCount = 0
-    pauseCount = 0
-    loop_count = 0
 
-    regulator = framerate_regulator(config['targetFPS'])
-    transportModes = parse_modes(
-        config["transport"]["modes"],
-        config["adsb"]["enabled"],
-        config["planeAlert"]["enabled"],
-    )
-    modeState = build_mode_state(transportModes, time.monotonic())
-    refreshExecutor = ThreadPoolExecutor(max_workers=4)
-    displayCaches: dict[str, AsyncRefreshCache[Any]] = {
-        "train": AsyncRefreshCache(
-            lambda: loadData(config["api"], config["journey"], config),
-            float(config["refreshTime"]),
-            refreshExecutor,
-        ),
-    }
-    if config["adsb"]["enabled"]:
-        displayCaches["adsb"] = AsyncRefreshCache(
-            lambda: loadAdsbData(config["adsb"]),
-            float(config["adsb"]["refreshTime"]),
-            refreshExecutor,
-        )
-        displayCaches["adsb-records"] = AsyncRefreshCache(
-            lambda: loadAdsbRecordsData(config["adsb"]),
-            float(config["adsb"]["refreshTime"]),
-            refreshExecutor,
-        )
-    if config["planeAlert"]["enabled"]:
-        displayCaches["plane-alert"] = AsyncRefreshCache(
-            lambda: loadPlaneAlertData(config["planeAlert"]),
-            float(config["planeAlert"]["refreshTime"]),
-            refreshExecutor,
-        )
+def main(max_frames: int | None = None):
+    """Run the display. A finite frame count supports the hardware-free harness."""
+    global config, font, fontBold, fontBoldTall, fontBoldLarge, render_frame_time, train_loop_elapsed
+    frames = 0
+    try:
+        print('Starting Train Departure Display v' + getVersionNumber())
+        config = loadConfig()
+        timing_enabled = config["performanceTiming"]
+        timing = DisplayTiming(config["targetFPS"], config["scrollSpeed"]) if timing_enabled else None
+        display_driver = FastSSD1322 if config["fastOledPacking"] else ssd1322
+        print("Display settings: modes={}, FPS={}, scrollSpeed={}, dualScreen={}, fastOledPacking={}".format(
+            config["transport"]["modes"], config["targetFPS"], config["scrollSpeed"],
+            config["dualScreen"], config["fastOledPacking"]
+        ))
+        if config['headless']:
+            print('Headless mode, running main loop without serial comms')
+            serial = noop()
+        else:
+            import RPi.GPIO as GPIO
+            GPIO.setwarnings(False)
+            serial = spi(port=0)
 
-    initial_refresh_modes = {
-        modeState.active_mode,
-        config["transport"]["fallbackMode"],
-    }
-    if "adsb-records" in initial_refresh_modes:
-        initial_refresh_modes.add("adsb")
-    for cache_mode in initial_refresh_modes:
-        if cache_mode in displayCaches:
-            displayCaches[cache_mode].refresh_if_due(time.monotonic(), force=True)
+        device = deduplicate_display(display_driver(serial, mode="1", rotate=config['screenRotation']),
+                                     timing=timing)
 
-    if (config['debug'] > 1):
-        # render screen and sleep for specified seconds
-        virtual = drawDebugScreen(device, width=widgetWidth, height=widgetHeight)
-        virtual.refresh()
         if config['dualScreen']:
-            virtual1 = drawDebugScreen(device1, width=widgetWidth, height=widgetHeight, screen="2")
-            virtual1.refresh()
-        time.sleep(config['debug'])
-    else:
-        # display NRE attribution while data loads
-        virtual = drawStartup(device, width=widgetWidth, height=widgetHeight)
-        virtual.refresh()
-        if config['dualScreen']:
-            virtual1 = drawStartup(device1, width=widgetWidth, height=widgetHeight)
-            virtual1.refresh()
-        if config['headless'] is not True:
-            time.sleep(5)
+            serial1 = noop() if config['headless'] else spi(port=1, gpio_DC=5, gpio_RST=6)
+            device1 = deduplicate_display(display_driver(serial1, mode="1", rotate=config['screenRotation']))
+        font = makeFont("Dot Matrix Regular.ttf", 10)
+        fontBold = makeFont("Dot Matrix Bold.ttf", 10)
+        fontBoldTall = makeFont("Dot Matrix Bold Tall.ttf", 10)
+        fontBoldLarge = makeFont("Dot Matrix Bold.ttf", 20)
 
-    timeAtStart = 0
-    timeNow = time.time()
-    timeFPS = time.time()
-    lastCacheRefreshCheck = 0.0
-    prefetchedForModeSwitch: str | None = None
-    activeScrollCompletion: ScrollCompletion | None = None
-    syncedEntryIndex = 0
-    transition_state: TransitionState | None = None
+        widgetWidth = 256
+        widgetHeight = 64
 
-    blankHours = []
-    if config['hoursPattern'].match(config['screenBlankHours']):
-        blankHours = [int(x) for x in config['screenBlankHours'].split('-')]
+        regulator = framerate_regulator(config['targetFPS'])
+        transportModes = parse_modes(
+            config["transport"]["modes"],
+            config["adsb"]["enabled"],
+            config["planeAlert"]["enabled"],
+        )
+        modeState = build_mode_state(transportModes, time.monotonic())
+        refreshExecutor = ThreadPoolExecutor(max_workers=4)
+        routeExecutor = ThreadPoolExecutor(max_workers=1)
+        route_cache = RouteCache(routeExecutor, timing=timing_enabled)
+        adsb_http = requests.Session()
+        alert_history = PlaneAlertHistoryCache()
+        displayCaches: dict[str, AsyncRefreshCache[Any]] = {
+            "train": AsyncRefreshCache(
+                lambda: loadData(config["api"], config["journey"], config),
+                float(config["refreshTime"]),
+                refreshExecutor,
+                name="train",
+                timing=timing_enabled,
+            ),
+        }
+        if config["adsb"]["enabled"]:
+            displayCaches["adsb"] = AsyncRefreshCache(
+                lambda: loadAdsbData(config["adsb"], route_cache, adsb_http, timing_enabled),
+                float(config["adsb"]["refreshTime"]),
+                refreshExecutor,
+                name="adsb",
+                timing=timing_enabled,
+            )
+            displayCaches["adsb-records"] = AsyncRefreshCache(
+                lambda: loadAdsbRecordsData(config["adsb"]),
+                float(config["adsb"]["refreshTime"]),
+                refreshExecutor,
+                name="adsb-records",
+                timing=timing_enabled,
+            )
+        if config["planeAlert"]["enabled"]:
+            displayCaches["plane-alert"] = AsyncRefreshCache(
+                lambda: loadPlaneAlertData(config["planeAlert"], alert_history),
+                float(config["planeAlert"]["refreshTime"]),
+                refreshExecutor,
+                name="plane-alert",
+                timing=timing_enabled,
+            )
 
-    while True:
-        with regulator:
-            if len(blankHours) == 2 and isRun(blankHours[0], blankHours[1]):
-                device.clear()
-                if config['dualScreen']:
-                    device1.clear()
-                time.sleep(10)
-            else:
-                if timeNow - timeFPS >= config['fpsTime']:
-                    timeFPS = time.time()
-                    print('Effective FPS: ' + str(round(regulator.effective_FPS(), 2)))
-                previousMode = modeState.active_mode
-                now_monotonic = time.monotonic()
-                active_snapshot = None
-                if modeState.active_mode in displayCaches:
-                    active_snapshot = displayCaches[modeState.active_mode].snapshot(
-                        now_monotonic,
-                    ).value
-                if transition_state is not None:
-                    target_snapshot = displayCaches[
-                        transition_state.target_mode
-                    ].snapshot(now_monotonic)
-                    if transition_is_complete(
-                        transition_state,
-                        now_monotonic,
-                        float(
-                            config["transport"]["transitionDurationSeconds"]
-                        ),
-                        target_snapshot.is_refreshing,
-                    ):
-                        transition_state = None
-                        modeState.last_switch = now_monotonic
+        initial_refresh_modes = {
+            modeState.active_mode,
+            config["transport"]["fallbackMode"],
+        }
+        if "adsb-records" in initial_refresh_modes:
+            initial_refresh_modes.add("adsb")
+        for cache_mode in initial_refresh_modes:
+            if cache_mode in displayCaches:
+                displayCaches[cache_mode].refresh_if_due(time.monotonic(), force=True)
+
+        if (config['debug'] > 1):
+            # render screen and sleep for specified seconds
+            virtual = drawDebugScreen(device, width=widgetWidth, height=widgetHeight)
+            virtual.refresh()
+            if config['dualScreen']:
+                virtual1 = drawDebugScreen(device1, width=widgetWidth, height=widgetHeight, screen="2")
+                virtual1.refresh()
+            time.sleep(config['debug'])
+        else:
+            # display NRE attribution while data loads
+            virtual = drawStartup(device, width=widgetWidth, height=widgetHeight)
+            virtual.refresh()
+            if config['dualScreen']:
+                virtual1 = drawStartup(device1, width=widgetWidth, height=widgetHeight)
+                virtual1.refresh()
+            if config['headless'] is not True:
+                time.sleep(5)
+
+        timeAtStart = 0
+        timeNow = time.monotonic()
+        timeFPS = time.monotonic()
+        lastCacheRefreshCheck = 0.0
+        prefetchedForModeSwitch: str | None = None
+        activeScrollCompletion: ScrollCompletion | None = None
+        syncedEntryIndex = 0
+        transition_state: TransitionState | None = None
+        cycle_snapshot = None
+        last_rendered_value = None
+        train_clock = TrainPageClock(mode_entry_interval_s("train", config))
+        screen_is_blank = False
+
+        blankHours = []
+        if config['hoursPattern'].match(config['screenBlankHours']):
+            blankHours = [int(x) for x in config['screenBlankHours'].split('-')]
+
+        while max_frames is None or frames < max_frames:
+            frames += 1
+            with regulator:
+                if len(blankHours) == 2 and isRun(blankHours[0], blankHours[1]):
+                    if not screen_is_blank:
+                        if timing is not None:
+                            timing.frame(None, time.monotonic())
+                            timing.reset_scroll()
+                        device.clear()
+                        if config['dualScreen']:
+                            device1.clear()
+                        screen_is_blank = True
+                    time.sleep(10)
+                else:
+                    if screen_is_blank:
+                        screen_is_blank = False
                         timeAtStart = 0
-                        active_snapshot = target_snapshot.value
-
-                can_switch_mode = transition_state is None and not (
-                    modeState.active_mode in SCROLL_SYNCED_MODES
-                    and activeScrollCompletion is not None
-                    and not activeScrollCompletion.complete
-                )
-                if can_switch_mode:
-                    update_mode_state(
-                        modeState,
-                        transportModes,
-                        now_monotonic,
-                        float(config["transport"]["modeDurationSeconds"]),
-                        mode_run_count=config["transport"].get("modeCycleCount"),
-                        entry_count=mode_entry_count(
-                            modeState.active_mode,
-                            active_snapshot,
-                            config,
-                        ),
-                        entry_interval_s=mode_entry_interval_s(
-                            modeState.active_mode,
-                            config,
-                            active_snapshot,
-                        ),
-                    )
-                scrollCompletedThisFrame = False
-                if modeState.active_mode != previousMode:
-                    timeAtStart = 0
-                    prefetchedForModeSwitch = None
-                    activeScrollCompletion = None
-                    syncedEntryIndex = 0
+                    if timeNow - timeFPS >= config['fpsTime']:
+                        timeFPS = time.monotonic()
+                        print('Effective FPS: ' + str(round(regulator.effective_FPS(), 2)))
+                    previousMode = modeState.active_mode
+                    now_monotonic = time.monotonic()
+                    if timing is not None:
+                        timing.frame(previousMode, now_monotonic)
                     active_snapshot = None
                     if modeState.active_mode in displayCaches:
-                        active_cache = displayCaches[modeState.active_mode]
-                        active_cache.refresh_if_due(now_monotonic, force=True)
-                        active_snapshot = active_cache.snapshot(now_monotonic).value
-                        transition_state = TransitionState(
-                            target_mode=modeState.active_mode,
-                            requested_at=now_monotonic,
+                        active_snapshot = displayCaches[modeState.active_mode].snapshot(
+                            now_monotonic,
+                        ).display_value
+                    if transition_state is not None:
+                        target_snapshot = displayCaches[
+                            transition_state.target_mode
+                        ].snapshot(now_monotonic)
+                        if transition_is_complete(
+                            transition_state,
+                            now_monotonic,
+                            float(
+                                config["transport"]["transitionDurationSeconds"]
+                            ),
+                            target_snapshot.is_refreshing and target_snapshot.value is None,
+                        ):
+                            transition_state = None
+                            modeState.last_switch = now_monotonic
+                            timeAtStart = 0
+                            active_snapshot = target_snapshot.display_value
+
+                    run_count = config["transport"].get("modeCycleCount")
+                    if transition_state is None and run_count is not None:
+                        if active_snapshot is False and cycle_snapshot is not None:
+                            cycle_snapshot = None
+                            activeScrollCompletion = None
+                            timeAtStart = 0
+                        if cycle_snapshot is None and active_snapshot is not None and active_snapshot is not False:
+                            cycle_snapshot = active_snapshot
+                            train_clock = TrainPageClock(mode_entry_interval_s("train", config))
+                            syncedEntryIndex = 0
+                            timeAtStart = 0
+                        if cycle_snapshot is not None:
+                            active_snapshot = cycle_snapshot
+
+                    scrollCompletedThisFrame = False
+                    if (
+                        modeState.active_mode in SCROLL_SYNCED_MODES
+                        and activeScrollCompletion is not None
+                        and activeScrollCompletion.complete
+                    ):
+                        syncedEntryIndex += 1
+                        activeScrollCompletion = None
+                        scrollCompletedThisFrame = True
+                    can_switch_mode = transition_state is None and not (
+                        modeState.active_mode in SCROLL_SYNCED_MODES
+                        and activeScrollCompletion is not None
+                        and not activeScrollCompletion.complete
+                    )
+                    if can_switch_mode and run_count is not None:
+                        active_mode = modeState.active_mode
+                        entry_count = mode_entry_count(active_mode, active_snapshot, config)
+                        if active_mode == "train":
+                            completed_entries = train_clock.completed_pages
+                        elif isinstance(active_snapshot, list) and active_snapshot:
+                            completed_entries = syncedEntryIndex
+                        else:
+                            # Empty/unavailable modes have no scrolling renderer.
+                            completed_entries = int(
+                                max(0, now_monotonic - modeState.last_switch)
+                                / mode_entry_interval_s(active_mode, config, active_snapshot)
+                            )
+                        if cycle_finished(active_mode, completed_entries, entry_count, run_count):
+                            if len(transportModes) > 1:
+                                modeState.active_mode = next_transport_mode(transportModes, active_mode)
+                            modeState.last_switch = now_monotonic
+                            cycle_snapshot = None
+                            if len(transportModes) == 1 and active_mode in displayCaches:
+                                active_snapshot = displayCaches[active_mode].snapshot(now_monotonic).display_value
+                                if active_snapshot is not False:
+                                    cycle_snapshot = active_snapshot
+                            syncedEntryIndex = 0
+                            train_clock = TrainPageClock(mode_entry_interval_s("train", config))
+                            timeAtStart = 0
+                            scrollCompletedThisFrame = True
+                    elif can_switch_mode:
+                        update_mode_state(
+                            modeState,
+                            transportModes,
+                            now_monotonic,
+                            float(config["transport"]["modeDurationSeconds"]),
+                            mode_run_count=None,
+                            entry_count=mode_entry_count(
+                                modeState.active_mode,
+                                active_snapshot,
+                                config,
+                            ),
+                            entry_interval_s=mode_entry_interval_s(
+                                modeState.active_mode,
+                                config,
+                                active_snapshot,
+                            ),
                         )
-                        virtual = drawTransitionScreen(
-                            device,
-                            widgetWidth,
-                            widgetHeight,
-                            modeState.active_mode,
-                        )
-                        if config['dualScreen']:
-                            virtual1 = drawTransitionScreen(
-                                device1,
+                    if modeState.active_mode != previousMode:
+                        if timing is not None:
+                            timing.reset_scroll()
+                        timeAtStart = 0
+                        prefetchedForModeSwitch = None
+                        activeScrollCompletion = None
+                        syncedEntryIndex = 0
+                        cycle_snapshot = None
+                        last_rendered_value = None
+                        train_clock = TrainPageClock(mode_entry_interval_s("train", config))
+                        active_snapshot = None
+                        if modeState.active_mode in displayCaches:
+                            active_cache = displayCaches[modeState.active_mode]
+                            active_cache.refresh_if_stale(now_monotonic, active_cache.refresh_interval_s)
+                            active_snapshot = active_cache.snapshot(now_monotonic).display_value
+                            transition_state = TransitionState(
+                                target_mode=modeState.active_mode,
+                                requested_at=now_monotonic,
+                            )
+                            virtual = drawTransitionScreen(
+                                device,
                                 widgetWidth,
                                 widgetHeight,
                                 modeState.active_mode,
                             )
-                elif (
-                    modeState.active_mode in SCROLL_SYNCED_MODES
-                    and activeScrollCompletion is not None
-                    and activeScrollCompletion.complete
-                ):
-                    syncedEntryIndex += 1
-                    activeScrollCompletion = None
-                    scrollCompletedThisFrame = True
-
-                refreshInterval = config["refreshTime"]
-                if modeState.active_mode in {"adsb", "adsb-records", "plane-alert"}:
-                    refreshInterval = mode_entry_interval_s(
-                        modeState.active_mode,
-                        config,
-                        active_snapshot,
-                    )
-
-                if (
-                    now_monotonic - lastCacheRefreshCheck
-                    >= CACHE_REFRESH_CHECK_INTERVAL_S
-                ):
-                    lastCacheRefreshCheck = now_monotonic
-                    if modeState.active_mode == "train":
-                        displayCaches["train"].refresh_if_due(now_monotonic)
-
-                    active_value = None
-                    if modeState.active_mode in displayCaches:
-                        active_value = displayCaches[modeState.active_mode].snapshot(
-                            now_monotonic,
-                        ).value
-                    active_limit = active_mode_limit_s(
-                        modeState.active_mode,
-                        active_value,
-                        config,
-                    )
-                    elapsed = now_monotonic - modeState.last_switch
-                    if (
-                        elapsed >= max(0.0, active_limit - PREFETCH_LEAD_TIME_S)
-                        and prefetchedForModeSwitch != modeState.active_mode
-                    ):
-                        prefetch_modes_for_next_cycle(
-                            displayCaches,
-                            transportModes,
+                            if config['dualScreen']:
+                                virtual1 = drawTransitionScreen(
+                                    device1,
+                                    widgetWidth,
+                                    widgetHeight,
+                                    modeState.active_mode,
+                                )
+                    refreshInterval = config["refreshTime"]
+                    if modeState.active_mode in {"adsb", "adsb-records", "plane-alert"}:
+                        refreshInterval = mode_entry_interval_s(
                             modeState.active_mode,
-                            now_monotonic,
+                            config,
+                            active_snapshot,
                         )
-                        prefetchedForModeSwitch = modeState.active_mode
 
-                shouldRedraw = timeNow - timeAtStart >= refreshInterval
-                if modeState.active_mode in SCROLL_SYNCED_MODES:
-                    if activeScrollCompletion is None:
-                        shouldRedraw = (
-                            scrollCompletedThisFrame
-                            or timeNow - timeAtStart >= refreshInterval
-                        )
-                    else:
-                        shouldRedraw = activeScrollCompletion.complete
-                if transition_state is not None:
-                    shouldRedraw = False
+                    if (
+                        now_monotonic - lastCacheRefreshCheck
+                        >= CACHE_REFRESH_CHECK_INTERVAL_S
+                    ):
+                        lastCacheRefreshCheck = now_monotonic
+                        if modeState.active_mode in displayCaches:
+                            displayCaches[modeState.active_mode].refresh_if_due(now_monotonic)
+                        fallback_mode = config["transport"]["fallbackMode"]
+                        if fallback_mode in displayCaches and active_snapshot is False:
+                            displayCaches[fallback_mode].refresh_if_due(now_monotonic)
 
-                if shouldRedraw:
-                    # check if debug mode is enabled
+                        if len(transportModes) > 1 and prefetchedForModeSwitch != modeState.active_mode:
+                            # A running cycle can keep showing an older snapshot after
+                            # a refresh. Time the same snapshot the renderer uses.
+                            active_limit = active_mode_limit_s(
+                                modeState.active_mode,
+                                active_snapshot,
+                                config,
+                            )
+                            elapsed = now_monotonic - modeState.last_switch
+                            if elapsed >= max(0.0, active_limit - PREFETCH_LEAD_TIME_S):
+                                prefetch_modes_for_next_cycle(
+                                    displayCaches, transportModes,
+                                    modeState.active_mode, now_monotonic,
+                                )
+                                prefetchedForModeSwitch = modeState.active_mode
+
+                    shouldRedraw = timeAtStart == 0 or active_snapshot is not last_rendered_value
                     if config["debug"] == True:
-                        print(config["debug"])
-                        virtual = drawDebugScreen(device, width=widgetWidth, height=widgetHeight, showTime=True)
-                        if config['dualScreen']:
-                            virtual1 = drawDebugScreen(device1, width=widgetWidth, height=widgetHeight, showTime=True, screen="2")
-                    elif modeState.active_mode == "adsb":
-                        aircraft = displayCaches["adsb"].snapshot(now_monotonic).value
-                        if aircraft is None:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="Loading ADS-B",
+                        shouldRedraw = timeNow - timeAtStart >= refreshInterval
+                    if modeState.active_mode in SCROLL_SYNCED_MODES:
+                        if activeScrollCompletion is None:
+                            shouldRedraw = (
+                                scrollCompletedThisFrame
+                                or timeAtStart == 0
+                                or active_snapshot is not last_rendered_value
+                                or timeNow - timeAtStart >= refreshInterval
                             )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="Loading ADS-B",
-                                )
-                        elif aircraft is not False:
-                            activeScrollCompletion = ScrollCompletion(
-                                SCROLL_REQUIRED_CYCLES,
-                            ) if aircraft else None
-                            virtual = drawAdsbSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                aircraft=aircraft,
-                                mode_elapsed_s=(
-                                    now_monotonic - modeState.last_switch
-                                ),
-                                entry_index=syncedEntryIndex,
-                                scroll_completion=activeScrollCompletion,
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawAdsbSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    aircraft=aircraft,
-                                    mode_elapsed_s=(
-                                        now_monotonic - modeState.last_switch
-                                    ),
-                                    entry_index=syncedEntryIndex,
-                                )
-                        elif config["transport"]["fallbackMode"] == "train":
-                            data = displayCaches["train"].snapshot(now_monotonic).value
-                            virtual, virtual1_candidate = draw_cached_train_signage(
-                                device,
-                                device1 if config['dualScreen'] else None,
-                                widgetWidth,
-                                widgetHeight,
-                                data,
-                            )
-                            if config['dualScreen']:
-                                virtual1 = virtual1_candidate
                         else:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="ADS-B unavailable",
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="ADS-B unavailable",
-                                )
-                    elif modeState.active_mode == "adsb-records":
-                        boards = displayCaches["adsb-records"].snapshot(
-                            now_monotonic,
-                        ).value
-                        if boards is None:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="Loading ADS-B records",
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="Loading ADS-B records",
-                                )
-                        elif boards is not False:
-                            activeScrollCompletion = ScrollCompletion(
-                                mode_scroll_required_cycles("adsb-records"),
-                            ) if boards else None
-                            virtual = drawAdsbRecordsSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                boards=boards,
-                                mode_elapsed_s=(
-                                    now_monotonic - modeState.last_switch
-                                ),
-                                entry_index=syncedEntryIndex,
-                                scroll_completion=activeScrollCompletion,
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawAdsbRecordsSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    boards=boards,
-                                    mode_elapsed_s=(
-                                        now_monotonic - modeState.last_switch
-                                    ),
-                                    entry_index=syncedEntryIndex,
-                                )
-                        elif config["transport"]["fallbackMode"] == "train":
-                            data = displayCaches["train"].snapshot(now_monotonic).value
-                            virtual, virtual1_candidate = draw_cached_train_signage(
-                                device,
-                                device1 if config['dualScreen'] else None,
-                                widgetWidth,
-                                widgetHeight,
-                                data,
-                            )
-                            if config['dualScreen']:
-                                virtual1 = virtual1_candidate
+                            shouldRedraw = activeScrollCompletion.complete
+                    if transition_state is not None:
+                        shouldRedraw = False
+
+                    if shouldRedraw:
+                        if timing is not None:
+                            timing.reset_scroll()
+                        if config["debug"] is True:
+                            virtual = drawDebugScreen(device, widgetWidth, widgetHeight, showTime=True)
+                            if config["dualScreen"]:
+                                virtual1 = drawDebugScreen(device1, widgetWidth, widgetHeight, screen="2", showTime=True)
                         else:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="ADS-B records unavailable",
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="ADS-B records unavailable",
+                            fallback = displayCaches["train"].snapshot(now_monotonic).display_value
+                            with log_operation_timing(f"{modeState.active_mode}.build_view", timing_enabled):
+                                virtual, virtual1_candidate, activeScrollCompletion = draw_cached_mode(
+                                    device, device1 if config["dualScreen"] else None,
+                                    widgetWidth, widgetHeight, modeState.active_mode,
+                                    active_snapshot, syncedEntryIndex,
+                                    now_monotonic - modeState.last_switch, fallback,
                                 )
-                    elif modeState.active_mode == "plane-alert":
-                        alerts = displayCaches["plane-alert"].snapshot(now_monotonic).value
-                        if alerts is None:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="Loading Plane-Alert",
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="Loading Plane-Alert",
-                                )
-                        elif alerts is not False:
-                            activeScrollCompletion = ScrollCompletion(
-                                SCROLL_REQUIRED_CYCLES,
-                            ) if alerts else None
-                            virtual = drawPlaneAlertSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                alerts=alerts,
-                                mode_elapsed_s=(
-                                    now_monotonic - modeState.last_switch
-                                ),
-                                entry_index=syncedEntryIndex,
-                                scroll_completion=activeScrollCompletion,
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawPlaneAlertSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    alerts=alerts,
-                                    mode_elapsed_s=(
-                                        now_monotonic - modeState.last_switch
-                                    ),
-                                    entry_index=syncedEntryIndex,
-                                )
-                        elif config["transport"]["fallbackMode"] == "train":
-                            data = displayCaches["train"].snapshot(now_monotonic).value
-                            virtual, virtual1_candidate = draw_cached_train_signage(
-                                device,
-                                device1 if config['dualScreen'] else None,
-                                widgetWidth,
-                                widgetHeight,
-                                data,
-                            )
-                            if config['dualScreen']:
+                            if config["dualScreen"]:
                                 virtual1 = virtual1_candidate
-                        else:
-                            virtual = drawBlankSignage(
-                                device,
-                                width=widgetWidth,
-                                height=widgetHeight,
-                                departureStation="Plane-Alert unavailable",
-                            )
-                            if config['dualScreen']:
-                                virtual1 = drawBlankSignage(
-                                    device1,
-                                    width=widgetWidth,
-                                    height=widgetHeight,
-                                    departureStation="Plane-Alert unavailable",
-                                )
-                    else:
-                        data = displayCaches["train"].snapshot(now_monotonic).value
-                        virtual, virtual1_candidate = draw_cached_train_signage(
-                            device,
-                            device1 if config['dualScreen'] else None,
-                            widgetWidth,
-                            widgetHeight,
-                            data,
+                        timeAtStart = time.monotonic()
+                        last_rendered_value = active_snapshot
+
+                    timeNow = time.monotonic()
+                    render_frame_time = time.monotonic()
+                    if transition_state is None:
+                        train_loop_elapsed = train_clock.sample(render_frame_time)
+                    virtual.refresh()
+                    if config['dualScreen']:
+                        virtual1.refresh()
+                    if transition_state is not None:
+                        mark_transition_visible(
+                            transition_state,
+                            time.monotonic(),
                         )
-                        if config['dualScreen']:
-                            virtual1 = virtual1_candidate
 
-                    timeAtStart = time.time()
+    except KeyboardInterrupt:
+        pass
+    except ValueError as err:
+        if max_frames is not None:
+            raise
+        print(f"Error: {err}")
+    finally:
+        if "refreshExecutor" in locals():
+            refreshExecutor.shutdown(wait=False, cancel_futures=True)
+        if "routeExecutor" in locals():
+            routeExecutor.shutdown(wait=False, cancel_futures=True)
+    # except KeyError as err:
+    #     print(f"Error: Please ensure the {err} environment variable is set")
 
-                timeNow = time.time()
-                render_frame_time = time.monotonic()
-                virtual.refresh()
-                if config['dualScreen']:
-                    virtual1.refresh()
-                if transition_state is not None:
-                    mark_transition_visible(
-                        transition_state,
-                        time.monotonic(),
-                    )
-
-except KeyboardInterrupt:
-    pass
-except ValueError as err:
-    print(f"Error: {err}")
-finally:
-    if "refreshExecutor" in locals():
-        refreshExecutor.shutdown(wait=False, cancel_futures=True)
-# except KeyError as err:
-#     print(f"Error: Please ensure the {err} environment variable is set")
+if __name__ == "__main__":
+    main()
 

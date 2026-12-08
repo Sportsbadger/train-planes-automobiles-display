@@ -1,7 +1,3 @@
-luma.oled
-timeloop
-requests
-xmltodict
-RPi.GPIO
-spidev
-cbor2<6
+-r requirements-common.txt
+RPi.GPIO==0.7.1
+spidev==3.8

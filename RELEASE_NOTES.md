@@ -1,0 +1,39 @@
+# Release 0.7.0 — reliability and performance
+
+Release candidate following the scroll-speed and stalled-transition fixes (PRs #41 and #42).
+
+## User-visible changes
+
+- National Rail requests now check HTTP status, handle SOAP faults and tolerate missing optional fields, empty boards, bus services and split-train calling points.
+- Failed refreshes retain the last good result for up to three refresh intervals, with bounded retry backoff and unavailable/fallback states. A successful empty board is not treated as a failed fetch.
+- Mode cycle counts use completed entries rather than an estimated duration. Train runs still cover two passes per configured cycle. Fresh prefetched snapshots are reused at transitions.
+- Plane-Alert timestamps are converted from UTC or their explicit offset to `TZ`; `planeAlertTimeOffset=0` is recommended for automatic GMT/BST. Nonzero offsets are additional corrections, not seasonal settings.
+- ADS-B uses `seen_pos` when available, falls back to `seen` for older feeds, and skips rows without usable age information. Statistics still sample display-selected aircraft, not the entire receiver stream.
+- Optional route requests run separately, using a bounded route cache and persistent HTTP session. Flights can display before route enrichment is available.
+- Train lower rows are pre-rendered in synchronized pairs, scroll duration metadata is reused, redundant display transfers are skipped (with a periodic full resend), and text/clock bitmap caches have byte limits.
+- Unchanged Plane-Alert history responses of reasonable size are reused; changed histories use bounded top-N selection rather than sorting every record. The source may still return its complete history.
+
+## Historical ADS-B statistics migration and rollback
+
+`adsbRecordsStorePath=/data/adsb-records.json` remains valid. Version 0.7.0 automatically and transactionally imports the JSON into `/data/adsb-records.sqlite3` on first access. The existing JSON is not overwritten. If a SQLite path is configured directly, that file is used instead.
+
+The new database appends observations, prunes the rolling week via a timestamp index, updates only changed all-time records and calculates rolling boards on demand. It serializes writes and supports backups while the app is running. See [configuration](docs/04-configuration.md#trimming-ads-b-statistics) for backup and trim commands.
+
+**Before deploying:** back up the old JSON off-device and confirm that the existing `/data` mount persists across Balena application updates. This release deliberately does not change the mount, because doing so could hide the existing data. After the migration, take a SQLite backup and verify the displayed historic extrema and hit counts. Rolling back the application to 0.6.2 reads the original JSON, not new observations collected in SQLite.
+
+## Verification
+
+- **134 Python 3.12 host tests passed**, covering the existing suite and new cache, SOAP, time zone, mode progression, route, SQLite migration/backup, concurrency and headless dual-display scenarios.
+- Synthetic local comparison: 250 refreshes of five aircraft (1,250 observations) took **1.02 s** with the former JSON implementation versus **0.08 s** with SQLite and deferred board construction on the development Mac (about 13× faster). Final store sizes were approximately 201 KB and 86 KB respectively, excluding transient SQLite journals. These are development-host results, not a measurement of actual Pi CPU, SD-card writes or OLED performance.
+- The Raspberry Pi container workflow builds both ARMv6 (Zero/Zero W) and ARM64 (Zero 2 W) images without deploying to Balena. Physical validation remains necessary for the real OLED, SPI wiring, persistent data and frame rate.
+- Common dependencies are pinned separately from hardware dependencies. Headless tests do not import GPIO or initialize real SPI. The previous upstream automatic Balena deployment workflow has been replaced with non-deploying build checks.
+
+## Deployment acceptance checklist
+
+1. Confirm both architecture build checks and Python tests pass on the PR.
+2. Back up existing records, confirm `TZ=Europe/London` and `planeAlertTimeOffset=0`, and note current frame rate/CPU/memory in Balena.
+3. Deploy the reviewed version, check startup reports v0.7.0, and verify historical records were migrated.
+4. Observe all four board modes and an entire cycle, including train columns, empty data, temporarily unavailable feeds and resumed connectivity.
+5. Compare CPU, memory, FPS, and records-store growth under the same settings as the previous release. Validate both Pi models if available.
+
+Not included by request: general numeric/coordinate validation of incoming aircraft or alert payloads; receiver-wide statistics; changes to the scheduled blanking/operating-hours semantics. There is no production deployment in this change.

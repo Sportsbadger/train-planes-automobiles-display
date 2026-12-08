@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 from typing import Sequence
 
-from adsb_records import AdsbRecordTrimResult, trim_adsb_record_store
+from adsb_records import AdsbRecordTrimResult, backup_adsb_record_store, trim_adsb_record_store
 
 DEFAULT_STORE_PATH = Path("/data/adsb-records.json")
 
@@ -60,6 +60,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Show what would be removed without writing the store.",
     )
+    parser.add_argument("--backup", type=Path, help="Write a consistent SQLite backup and exit.")
     return parser.parse_args(argv)
 
 
@@ -79,6 +80,10 @@ def format_result(result: AdsbRecordTrimResult, *, dry_run: bool) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ADS-B record trim command."""
     args = parse_args(argv)
+    if args.backup is not None:
+        backup_adsb_record_store(args.store, args.backup)
+        print(f"Backup written to {args.backup}")
+        return 0
     result = trim_adsb_record_store(
         args.store,
         hex_values=args.hex_values,

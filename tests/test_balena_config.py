@@ -22,7 +22,7 @@ def test_balena_default_rotation_includes_plane_alert_when_enabled():
 
     assert "planeAlertEnabled: True" in text
     assert "transportModes: train,plane-alert" in text
-    assert "intermissionDuration: 2" in text
+    assert "transportTransitionDurationSeconds: 2" in text
 
 
 def test_balena_adsb_records_default_uses_persistent_data_path():
@@ -30,4 +30,15 @@ def test_balena_adsb_records_default_uses_persistent_data_path():
 
     assert "adsbRecordsStorePath: /data/adsb-records.json" in text
     assert "adsbRecordsWindows: 24hr,7 day,All Time" in text
+
+
+def test_balena_version_and_defaults_are_consistent():
+    text = BALENA_YML.read_text(encoding="utf-8")
+    version = (PROJECT_ROOT / "VERSION").read_text().strip()
+    assert f"version: {version}" in text
+    assert text.count("loopDepartureCount:") == 1
+    assert "loopDepartureCount: 10" in text
+    assert "loopDepartureInterval: 10" in text
+    assert "refreshTime: 120" in text
+    assert "fpsTime: 10" in text
 

@@ -26,7 +26,7 @@
 
 The recommended deployment path uses balenaCloud for fleet management and OTA updates.
 
-[![balena deploy button](https://balena.io/deploy.svg)](https://dashboard.balena-cloud.com/deploy?repoUrl=https://github.com/Sportsbadger/train-departure-display&defaultDeviceType=raspberry-pi)
+[![balena deploy button](https://balena.io/deploy.svg)](https://dashboard.balena-cloud.com/deploy?repoUrl=https://github.com/Sportsbadger/train-planes-automobiles-display&defaultDeviceType=raspberry-pi)
 
 1. Create a balenaCloud account.
 2. Deploy using the button above.
@@ -47,7 +47,7 @@ You can run the display loop on a development machine without a connected OLED b
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-common.txt
 export apiKey="your-openldbws-api-key"
 export departureStation="PAD"
 export headless="True"
@@ -55,6 +55,9 @@ python src/main.py
 ```
 
 If you are running on a Raspberry Pi with the OLED attached, omit `headless` to render to the display.
+
+For Raspberry Pi installations use `requirements.txt` (includes native GPIO and SPI drivers).
+See [Release 0.7.0](RELEASE_NOTES.md) for the reliability upgrade, statistics migration, backup procedure and verification checklist.
 
 ## Credits
 
