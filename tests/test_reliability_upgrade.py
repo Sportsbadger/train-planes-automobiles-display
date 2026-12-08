@@ -321,11 +321,13 @@ def test_invalid_configuration_uses_safe_defaults(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["train", "adsb", "adsb-records", "plane-alert"])
-def test_all_modes_render_headless_on_two_screens(monkeypatch, mode):
+@pytest.mark.parametrize("smooth_horizontal", [False, True])
+def test_all_modes_render_headless_on_two_screens(monkeypatch, mode, smooth_horizontal):
     import main
     monkeypatch.setenv("headless", "True")
     monkeypatch.setenv("dualScreen", "True")
     monkeypatch.setenv("targetFPS", "0")
+    monkeypatch.setenv("smoothHorizontalScroll", str(smooth_horizontal))
     monkeypatch.setenv("transportModes", mode)
     monkeypatch.setenv("transportModeCycleCount", "1")
     monkeypatch.setenv("adsbEnabled", "False")

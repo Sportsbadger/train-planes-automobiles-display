@@ -303,6 +303,7 @@ def renderStations(
     motion = ScrollMotion(
         ScrollGeometry(txt_width, txt_height, config["scrollSpeed"], initial_pause_s),
         completion,
+        smooth_horizontal=config["smoothHorizontalScroll"],
     )
 
     def drawText(draw, *_):
@@ -1417,9 +1418,10 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
         timing_enabled = config["performanceTiming"]
         timing = DisplayTiming(config["targetFPS"], config["scrollSpeed"]) if timing_enabled else None
         display_driver = FastSSD1322 if config["fastOledPacking"] else ssd1322
-        print("Display settings: modes={}, FPS={}, scrollSpeed={}, dualScreen={}, fastOledPacking={}".format(
+        print(("Display settings: modes={}, FPS={}, scrollSpeed={}, dualScreen={}, "
+               "fastOledPacking={}, smoothHorizontalScroll={}").format(
             config["transport"]["modes"], config["targetFPS"], config["scrollSpeed"],
-            config["dualScreen"], config["fastOledPacking"]
+            config["dualScreen"], config["fastOledPacking"], config["smoothHorizontalScroll"]
         ))
         if config['headless']:
             print('Headless mode, running main loop without serial comms')

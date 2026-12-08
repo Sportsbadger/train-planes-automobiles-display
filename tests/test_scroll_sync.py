@@ -95,6 +95,38 @@ def test_scroll_completion_respects_cycles_even_after_render_stall():
     assert completion.complete
 
 
+def test_smooth_horizontal_scroll_discards_progress_lost_to_stalls():
+    motion = ScrollMotion(ScrollGeometry(100, 0, 4, initial_pause_s=0), smooth_horizontal=True)
+
+    times = (0, 0.25, 1, 1.125, 1.25, 2.25, 2.375, 2.5)
+    assert [motion.sample(now) for now in times] == [
+        (0, 0), (-1, 0), (-2, 0), (-2, 0), (-3, 0), (-4, 0), (-4, 0), (-5, 0)
+    ]
+
+
+def test_smooth_horizontal_scroll_completes_after_rendering_the_exit_and_pause():
+    geometry = ScrollGeometry(2, 2, 4, initial_pause_s=0.5, exit_pause_s=0.25)
+    completion = ScrollCompletion(required_cycles=2)
+    motion = ScrollMotion(geometry, completion, smooth_horizontal=True)
+
+    assert motion.sample(0) == (0, 2)
+    assert motion.sample(0.25) == (0, 1)
+    assert motion.sample(0.75) == (0, 0)
+    assert motion.reading_pause_until(0.75) == 1
+    assert motion.reading_pause_until(5) == 0
+    assert motion.sample(5) == (-1, 0)
+    assert motion.sample(6) == (-2, 0)
+    assert motion.sample(6.125) == (-2, 0)
+    assert completion.completed_cycles == 0
+    assert motion.sample(6.25) == (0, 2)
+    assert completion.completed_cycles == 1
+
+    assert motion.sample(10) == (-1, 0)
+    assert motion.sample(11) == (-2, 0)
+    assert motion.sample(11.25) is None
+    assert completion.complete
+
+
 def test_train_loop_uses_shared_time_and_displays_odd_final_page():
     assert departure_loop_frame(0, 5, 10, 24, 24) == (0, 2, 0)
     assert departure_loop_frame(9.5, 5, 10, 24, 24) == (0, 2, 12)

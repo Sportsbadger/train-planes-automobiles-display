@@ -1,3 +1,7 @@
+# Release 0.7.5 — horizontal scroll pacing trial
+
+- Set `smoothHorizontalScroll=True` per device to limit horizontal text to one pixel per rendered update. The configured `scrollSpeed` remains the speed ceiling. Slow frames extend the scroll instead of making the text jump to catch up.
+
 # Release 0.7.4 — display efficiency trial
 
 - ADS-B observation writes use a bounded background queue. The writer prefers a scroll pause or static transition and stops waiting for a pause after two seconds. Normal shutdown drains submitted batches and observations retain their capture times.

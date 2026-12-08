@@ -34,6 +34,7 @@ These environment variables are specified using the [balenaCloud dashboard](http
 | `lastLineText` | `****Last Line****` (end-of-list marker shown centered in ADS-B and Plane-Alert lower rows)
 | `targetFPS` | `20` (Frame rate regulator FPS target; 0 disables the regulator, which will increase FPS on constrained CPU, but will run the CPU hot at 100%.)
 | `scrollSpeed` | `50` (Pixels per second for text scrolling and train-row transitions; independent of `targetFPS` and board model. Try `30` for a slower, readable display. Values are clamped to 1–200; blank, invalid or non-finite values use 50.) |
+| `smoothHorizontalScroll` | `False` (Set `True` on an individual device to cap horizontal text at one pixel per rendered update. The text slows down when the device cannot maintain the configured speed.) |
 | `debug` | `False` (Display debugging information; `True` shows the debug info permanently, any integer `>1` will show instead of the splash screen for that number of seconds)
 
 ### Scroll speed on different Raspberry Pi models
