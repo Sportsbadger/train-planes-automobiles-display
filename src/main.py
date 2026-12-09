@@ -160,6 +160,7 @@ STATIC_SNAPSHOT_INTERVAL_S = 60.0
 SCROLL_SNAPSHOT_INTERVAL_S = 0.02
 LOWER_ROW_HEIGHT = 12
 LOWER_ROWS_BLOCK_HEIGHT = 2 * LOWER_ROW_HEIGHT
+LOWER_ROW_CHANGE_RATE = 0.8
 # A single timestamp shared by every hotspot on both displays in a frame.
 render_frame_time = time.monotonic()
 train_loop_elapsed = 0.0
@@ -181,7 +182,7 @@ def _calculate_mode_entry_interval(mode, app_config, value):
     if mode in {"adsb", "plane-alert"}:
         base_interval *= PLANE_ENTRY_SCROLL_MULTIPLIER
     elif mode == "train":
-        base_interval = max(base_interval, LOWER_ROWS_BLOCK_HEIGHT / app_config["scrollSpeed"])
+        return max(base_interval, LOWER_ROWS_BLOCK_HEIGHT / app_config["scrollSpeed"]) / LOWER_ROW_CHANGE_RATE
 
     detail_duration = max_mode_scroll_duration_s(mode, value, app_config)
     page_count = (_max_summary_row_count(mode, value, app_config) + 1) // 2
@@ -213,7 +214,8 @@ def _summary_page_interval(page_count, detail_duration, app_config):
     slide_time = LOWER_ROWS_BLOCK_HEIGHT / app_config["scrollSpeed"]
     preferred = float(app_config["loopDepartureInterval"])
     # Fit pages alongside the detail scroll when possible, with a readable hold.
-    return max(slide_time, min(preferred, max(slide_time + 1.0, detail_duration / page_count)))
+    nominal_interval = max(slide_time, min(preferred, max(slide_time + 1.0, detail_duration / page_count)))
+    return nominal_interval / LOWER_ROW_CHANGE_RATE
 
 
 def effective_scroll_frame_interval_s(app_config: dict[str, Any]) -> float:
@@ -738,11 +740,13 @@ def drawSignage(device, width, height, data, *, clear_on_build=True):
                 page.paste(column, (x, 0))
             pages.append(page)
 
+        interval = mode_entry_interval_s("train", config)
+        speed = config["scrollSpeed"]
+
         def render_loop_page(draw, *_):
             current, upcoming, offset = departure_loop_frame(
                 train_loop_elapsed, len(loop_state.departures),
-                float(config["loopDepartureInterval"]), loop_block_height,
-                config["scrollSpeed"],
+                interval, loop_block_height, speed,
             )
             draw.bitmap((0, -offset), pages[current // 2], fill="yellow")
             draw.bitmap((0, loop_block_height - offset), pages[upcoming // 2], fill="yellow")

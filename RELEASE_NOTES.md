@@ -1,3 +1,7 @@
+# Release 0.7.8 — slower lower-row rotation
+
+- Lower-row pairs change 20% less often. The extra time goes into the pause between pairs. The vertical slide and horizontal text use the configured scroll speed.
+
 # Release 0.7.7 — lower-row display limits
 
 - ADS-B, Watchlist and Statistics have separate limits for the lower two rows. ADS-B and Watchlist can show entries beyond the featured top-line rotation.

@@ -401,16 +401,17 @@ def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode)
     for _ in range(completion.required_cycles):
         completion.mark_cycle_complete()
     first = sample(0.0)
-    midway = sample(1.5)
-    second = sample(2.0)
+    assert sample(1.5).tobytes() == first.tobytes()
+    midway = sample(2.0)
+    second = sample(2.5)
     assert first.tobytes() != second.tobytes()
     assert midway.crop((0, 0, 256, 12)).tobytes() == first.crop((0, 12, 256, 24)).tobytes()
     assert midway.crop((0, 12, 256, 24)).tobytes() == second.crop((0, 0, 256, 12)).tobytes()
-    final = sample(4.0)
+    final = sample(5.0)
     assert final.crop((0, 0, 256, 12)).getbbox()
     assert final.crop((0, 12, 256, 24)).getbbox() is None
     assert not completion.entry_complete
-    assert sample(6.0).tobytes() == final.tobytes()
+    assert sample(7.5).tobytes() == final.tobytes()
     assert completion.entry_complete
 
 
