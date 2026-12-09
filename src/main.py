@@ -1737,10 +1737,18 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                             else:
                                 fallback = displayCaches["train"].snapshot(now_monotonic).display_value
                                 with log_operation_timing(f"{modeState.active_mode}.build_view", timing_enabled):
+                                    view_snapshot = active_snapshot
+                                    if (modeState.active_mode == "adsb" and active_snapshot
+                                            and config["adsb"]["routeLookupEnabled"]):
+                                        # The cycle holds the aircraft order while route lookups finish.
+                                        view_snapshot = route_cache.apply(
+                                            active_snapshot, config["adsb"], now=now_monotonic,
+                                            request_missing=False,
+                                        )
                                     virtual, virtual1_candidate, activeScrollCompletion = draw_cached_mode(
                                         device, device1 if config["dualScreen"] else None,
                                         widgetWidth, widgetHeight, modeState.active_mode,
-                                        active_snapshot, syncedEntryIndex,
+                                        view_snapshot, syncedEntryIndex,
                                         now_monotonic - modeState.last_switch, fallback,
                                     )
                             prepared_train = None

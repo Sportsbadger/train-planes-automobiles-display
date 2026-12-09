@@ -662,6 +662,7 @@ def format_seen(seconds: float) -> str:
 def build_detail_text(aircraft: AdsbAircraft) -> str:
     """Build the scrolling detail line for an aircraft."""
     parts = [
+        aircraft.route,
         aircraft.description,
         format_bearing(aircraft.bearing_deg),
         format_heading(aircraft.track_deg),

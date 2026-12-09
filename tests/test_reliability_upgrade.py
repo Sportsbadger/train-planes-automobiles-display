@@ -218,7 +218,55 @@ def test_route_cache_returns_local_data_without_waiting_for_lookup():
     assert cache.apply(aircraft, config, now=0)[0].route == ""
     key = (config["routeApiUrl"], "iata", "abc", "BAW1")
     executor.future.set_result(([(key, "BAW1")], {"BAW1": AdsbRoute("BAW1", "LHR", "JFK")}))
-    assert cache.apply(aircraft, config, now=1)[0].route == "LHR-JFK"
+    assert cache.apply(aircraft, config, now=1, request_missing=False)[0].route == "LHR-JFK"
+    assert aircraft[0].route == ""
+    assert cache.apply(aircraft, config, now=301, request_missing=False)[0].route == ""
+    assert cache.future is None
+
+
+@pytest.mark.parametrize("primary", ["empty", "partial", "timeout"])
+def test_route_lookup_uses_standing_data_for_missing_callsigns(monkeypatch, primary):
+    import route_cache
+    from adsb import build_detail_text
+
+    aircraft = parse_aircraft({"aircraft": [
+        {"hex": "abc", "flight": "BAW117", "lat": 51, "lon": 0, "seen": 1},
+        {"hex": "def", "flight": "ITY110", "lat": 51, "lon": 0.1, "seen": 1},
+        {"hex": "123", "flight": "UNKN123", "lat": 51, "lon": 0.2, "seen": 1},
+    ]}, 51, 0, 30, None, None, 3)
+    config = {"routeApiUrl": "https://example.test", "routeDisplay": "iata",
+              "routeFetchTimeout": 2, "userAgent": "test"}
+    cache = RouteCache(ImmediateExecutor())
+
+    def fetch_primary(*args, **kwargs):
+        if primary == "timeout":
+            raise requests.Timeout()
+        if primary == "partial":
+            return [{"callsign": "BAW117", "_airport_codes_iata": "LHR-JFK"}]
+        return []
+
+    urls = []
+    def fetch_standing(url, **kwargs):
+        urls.append(url)
+        callsign = Path(url).stem
+        result = requests.Response()
+        result.status_code = 404 if callsign == "UNKN123" else 200
+        codes = {"BAW117": "LHR-JFK", "ITY110": "FCO-AMS"}
+        result._content = json.dumps({"callsign": callsign, "_airport_codes_iata": codes.get(callsign, "")}).encode()
+        return result
+
+    monkeypatch.setattr(route_cache, "fetch_route_lookup_json", fetch_primary)
+    monkeypatch.setattr(cache.http, "get", fetch_standing)
+    assert [entry.route for entry in cache.apply(aircraft, config, now=0)] == ["", "", ""]
+    enriched = cache.apply(aircraft, config, now=1, request_missing=False)
+    assert [entry.route for entry in enriched] == ["LHR-JFK", "FCO-AMS", ""]
+    assert build_detail_text(enriched[0]).startswith("LHR-JFK  ")
+    expected_paths = ["IT/ITY110.json", "UN/UNKN123.json"]
+    if primary != "partial":
+        expected_paths.insert(0, "BA/BAW117.json")
+    assert urls == [f"{route_cache.STANDING_ROUTES_URL}/{path}" for path in expected_paths]
+    cache.apply(aircraft, config, now=5)
+    assert cache.future is None
 
 
 def test_plane_alert_reuses_identical_history(monkeypatch):

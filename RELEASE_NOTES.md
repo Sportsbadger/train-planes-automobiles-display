@@ -1,3 +1,7 @@
+# Release 0.7.9 — ADS-B route lookup fallback
+
+- When the configured route service has no match, enabled ADS-B route lookups can use published Virtual Radar Server routes by callsign. The default scrolling detail includes the route when available, and cached results can appear when the next aircraft is displayed in the same cycle.
+
 # Release 0.7.8 — slower lower-row rotation
 
 - Lower-row pairs change 20% less often. The extra time goes into the pause between pairs. The vertical slide and horizontal text use the configured scroll speed.
