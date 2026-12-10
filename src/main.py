@@ -774,15 +774,47 @@ def drawSignage(device, width, height, data, *, clear_on_build=True):
     return virtualViewport
 
 
-def renderAdsbSummary(left_text: str, right_text: str, font):
-    def drawText(draw, width, *_):
-        _, _, left_bitmap = cachedBitmapText(left_text, font)
-        right_width, _, right_bitmap = cachedBitmapText(right_text, font)
+def _fit_summary_bitmap(text, text_font, available, *, keep_end=False):
+    if not text or available <= 0:
+        return 0, None
+    text_width, _, bitmap = cachedBitmapText(text, text_font)
+    if text_width <= available:
+        return text_width, bitmap
 
-        draw.bitmap((0, 0), left_bitmap, fill="yellow")
-        if right_text:
+    marker = "..."
+    best_width, _, best_bitmap = cachedBitmapText(marker, text_font)
+    if best_width > available:
+        return 0, None
+
+    low, high = 1, len(text) - 1
+    while low <= high:
+        length = (low + high) // 2
+        candidate = marker + text[-length:].lstrip() if keep_end else text[:length].rstrip() + marker
+        candidate_width, _, candidate_bitmap = cachedBitmapText(candidate, text_font)
+        if candidate_width <= available:
+            best_width, best_bitmap = candidate_width, candidate_bitmap
+            low = length + 1
+        else:
+            high = length - 1
+    return best_width, best_bitmap
+
+
+def renderAdsbSummary(left_text: str, right_text: str, display_font):
+    def drawText(draw, width, *_):
+        left_width = cachedBitmapText(left_text, display_font)[0] if left_text else 0
+        right_width = cachedBitmapText(right_text, display_font)[0] if right_text else 0
+        gap = 4 if left_text and right_text else 0
+        available = max(0, width - gap)
+        # Leave room for the callsign when the right side is too wide.
+        right_budget = min(right_width, available - min(left_width, available // 2))
+        right_width, right_bitmap = _fit_summary_bitmap(right_text, display_font, right_budget, keep_end=True)
+        _, left_bitmap = _fit_summary_bitmap(left_text, display_font, available - right_width)
+
+        if left_bitmap is not None:
+            draw.bitmap((0, 0), left_bitmap, fill="yellow")
+        if right_bitmap is not None:
             draw.bitmap(
-                (max(0, width - right_width), 0),
+                (width - right_width, 0),
                 right_bitmap,
                 fill="yellow",
             )

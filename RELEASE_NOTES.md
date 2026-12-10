@@ -1,3 +1,7 @@
+# Release 0.7.10 — readable ADS-B headlines
+
+- The ADS-B headline shows the callsign on the left and aircraft figures on the right. The route appears in the scrolling details. Long headline templates are shortened to fit.
+
 # Release 0.7.9 — ADS-B route lookup fallback
 
 - When the configured route service has no match, enabled ADS-B route lookups can use published Virtual Radar Server routes by callsign. The default scrolling detail includes the route when available, and cached results can appear when the next aircraft is displayed in the same cycle.

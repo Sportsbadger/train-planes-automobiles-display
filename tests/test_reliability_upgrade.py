@@ -463,6 +463,44 @@ def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode)
     assert completion.entry_complete
 
 
+def test_adsb_headline_keeps_left_and_right_text_apart(monkeypatch):
+    import main
+
+    bold = main.makeFont("Dot Matrix Bold.ttf", 10)
+    bitmap_text = {}
+    cached_text = main.cachedBitmapText
+
+    def track_bitmap(text, text_font):
+        result = cached_text(text, text_font)
+        bitmap_text[id(result[2])] = text
+        return result
+
+    class Draw:
+        def __init__(self):
+            self.blocks = []
+
+        def bitmap(self, position, bitmap, **kwargs):
+            self.blocks.append((position[0], bitmap.width, bitmap_text[id(bitmap)]))
+
+    monkeypatch.setattr(main, "cachedBitmapText", track_bitmap)
+    width = 256
+    draw = Draw()
+    main.renderAdsbSummary("1st  BAW117", "B77W  460kt  12nm  38000ft", bold)(draw, width)
+    assert [block[2] for block in draw.blocks] == ["1st  BAW117", "B77W  460kt  12nm  38000ft"]
+
+    draw = Draw()
+    main.renderAdsbSummary(
+        "1st  BAW117  London Heathrow-New York John F Kennedy",
+        "Boeing 777-300ER  460kt  12nm  38000ft",
+        bold,
+    )(draw, width)
+    left, right = draw.blocks
+    assert left[2].startswith("1st  BAW117") and left[2].endswith("...")
+    assert right[2].startswith("...") and right[2].endswith("38000ft")
+    assert left[0] + left[1] + 4 <= right[0]
+    assert right[0] + right[1] == width
+
+
 @pytest.mark.parametrize("mode", ["adsb", "plane-alert", "adsb-records"])
 def test_lower_row_limits_are_independent_of_featured_entries(monkeypatch, mode):
     import data_sources

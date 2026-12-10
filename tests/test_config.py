@@ -76,7 +76,7 @@ def test_adsb_config_defaults_to_disabled_train_only(monkeypatch):
     assert config["adsb"]["routeDisplay"] == "iata"
     assert (
         config["adsb"]["topLeftTemplate"]
-        == "{position_ordinal}  {summary_left}"
+        == "{position_ordinal}  {display_name}"
     )
     assert (
         config["adsb"]["topRightTemplate"]

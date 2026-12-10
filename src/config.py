@@ -9,7 +9,7 @@ from scroll_sync import parse_scroll_speed
 
 
 DEFAULT_ADSB_RECORDS_STORE_PATH = "/data/adsb-records.json"
-DEFAULT_ADSB_TOP_LEFT_TEMPLATE = "{position_ordinal}  {summary_left}"
+DEFAULT_ADSB_TOP_LEFT_TEMPLATE = "{position_ordinal}  {display_name}"
 DEFAULT_ADSB_TOP_RIGHT_TEMPLATE = (
     "{aircraft_type}  {summary_speed}  {distance}  {altitude}"
 )
