@@ -351,7 +351,7 @@ def renderStations(
 
 
 def renderTime(draw, width, *_):
-    rawTime = datetime.now().time()
+    rawTime = datetime.now(config["timeZone"]).time()
     hour, minute, second = str(rawTime).split('.')[0].split(':')
 
     w1, _, HMBitmap = clockRenderCache.get("{}:{}".format(hour, minute), fontBoldLarge)
@@ -1539,7 +1539,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
         while (max_frames is None or frames < max_frames) and (should_stop is None or not should_stop()):
             frames += 1
             with regulator:
-                if len(blankHours) == 2 and isRun(blankHours[0], blankHours[1]):
+                if len(blankHours) == 2 and isRun(*blankHours, check_time=datetime.now(config["timeZone"]).time()):
                     if not screen_is_blank:
                         if timing is not None:
                             timing.frame(None, time.monotonic())

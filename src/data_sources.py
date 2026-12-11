@@ -1,4 +1,5 @@
 """Data source adapters. These run in background threads, never during rendering."""
+from datetime import datetime
 from pathlib import Path
 from time import time
 from typing import Any
@@ -17,7 +18,7 @@ def loadData(apiConfig, journeyConfig, config):
     runHours = []
     if config['hoursPattern'].match(apiConfig['operatingHours']):
         runHours = [int(x) for x in apiConfig['operatingHours'].split('-')]
-    if len(runHours) == 2 and not isRun(runHours[0], runHours[1]):
+    if len(runHours) == 2 and not isRun(*runHours, check_time=datetime.now(config.get("timeZone")).time()):
         return False, False, journeyConfig['outOfHoursName']
 
     departures, stationName = loadDeparturesForStation(
