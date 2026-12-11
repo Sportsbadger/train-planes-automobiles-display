@@ -81,8 +81,11 @@ data:
     - fastOledPacking: False
     - debug: False
     - adsbEnabled: False
+    - adsbDisplayCount: 5
+    - adsbLowerRowCount:
     - adsbRecordsStorePath: /data/adsb-records.json
     - adsbRecordsWindows: 24hr,7 day,All Time
+    - adsbRecordsLowerRowCount:
     - planeAlertEnabled: True
     - transportModes: train,plane-alert
     - transportModeDurationSeconds: 300
@@ -93,6 +96,7 @@ data:
     - planeAlertSourceUrl: http://192.168.1.74:8083/cgi/stream.sh?mode=plane-alert&date=all
     - planeAlertRefreshTime: 30
     - planeAlertDisplayCount: 30
+    - planeAlertLowerRowCount:
     - planeAlertTimeOffset: 0
-version: 0.7.5
+version: 0.7.10
 

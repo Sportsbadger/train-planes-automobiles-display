@@ -1,3 +1,23 @@
+# Release 0.7.10 — readable ADS-B headlines
+
+- The ADS-B headline shows the callsign on the left and aircraft figures on the right. The route appears in the scrolling details. Long headline templates are shortened to fit.
+
+# Release 0.7.9 — ADS-B route lookup fallback
+
+- When the configured route service has no match, enabled ADS-B route lookups can use published Virtual Radar Server routes by callsign. The default scrolling detail includes the route when available, and cached results can appear when the next aircraft is displayed in the same cycle.
+
+# Release 0.7.8 — slower lower-row rotation
+
+- Lower-row pairs change 20% less often. The extra time goes into the pause between pairs. The vertical slide and horizontal text use the configured scroll speed.
+
+# Release 0.7.7 — lower-row display limits
+
+- ADS-B, Watchlist and Statistics have separate limits for the lower two rows. ADS-B and Watchlist can show entries beyond the featured top-line rotation.
+
+# Release 0.7.6 — scrolling summary rows
+
+- The lower two rows slide through upcoming aircraft in ADS-B and Watchlist, and through each period's records in Statistics. The display shows at least one full pass through the lower rows before advancing the featured entry or statistics period.
+
 # Release 0.7.5 — horizontal scroll pacing trial
 
 - Set `smoothHorizontalScroll=True` per device to limit horizontal text to one pixel per rendered update. The configured `scrollSpeed` remains the speed ceiling. Slow frames extend the scroll instead of making the text jump to catch up.

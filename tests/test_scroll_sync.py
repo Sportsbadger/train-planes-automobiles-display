@@ -140,3 +140,8 @@ def test_train_loop_extends_period_if_scroll_is_slower_than_interval():
     assert departure_loop_frame(4, 3, 2, 24, 6) == (2, 0, 0)
     assert departure_loop_frame(0, 0, 2, 24, 6) == (0, 0, 0)
 
+
+def test_pair_rotation_starts_the_next_page_at_a_fractional_boundary():
+    period = 2.9
+    assert departure_loop_frame(3 * period, 10, period, 24, 24) == (6, 8, 0)
+

@@ -20,8 +20,6 @@ from adsb_records import (
     AdsbRecordBoard,
     build_record_summary_text,
     format_record_line,
-    record_mode_entry_count,
-    select_record_display_page,
 )
 from config import loadConfig
 from plane_alert import (
@@ -67,6 +65,7 @@ from scroll_sync import (
     ScrollCompletion,
     ScrollGeometry,
     ScrollMotion,
+    aircraft_snapshot_limit,
     departure_loop_frame,
     mode_scroll_required_cycles,
 )
@@ -159,7 +158,9 @@ PREFETCH_LEAD_TIME_S = 10.0
 PLANE_ENTRY_SCROLL_MULTIPLIER = 2.0
 STATIC_SNAPSHOT_INTERVAL_S = 60.0
 SCROLL_SNAPSHOT_INTERVAL_S = 0.02
-TRAIN_LOOP_BLOCK_HEIGHT = 24
+LOWER_ROW_HEIGHT = 12
+LOWER_ROWS_BLOCK_HEIGHT = 2 * LOWER_ROW_HEIGHT
+LOWER_ROW_CHANGE_RATE = 0.8
 # A single timestamp shared by every hotspot on both displays in a frame.
 render_frame_time = time.monotonic()
 train_loop_elapsed = 0.0
@@ -181,9 +182,40 @@ def _calculate_mode_entry_interval(mode, app_config, value):
     if mode in {"adsb", "plane-alert"}:
         base_interval *= PLANE_ENTRY_SCROLL_MULTIPLIER
     elif mode == "train":
-        base_interval = max(base_interval, TRAIN_LOOP_BLOCK_HEIGHT / app_config["scrollSpeed"])
+        return max(base_interval, LOWER_ROWS_BLOCK_HEIGHT / app_config["scrollSpeed"]) / LOWER_ROW_CHANGE_RATE
 
-    return max(base_interval, max_mode_scroll_duration_s(mode, value, app_config))
+    detail_duration = max_mode_scroll_duration_s(mode, value, app_config)
+    page_count = (_max_summary_row_count(mode, value, app_config) + 1) // 2
+    if page_count > 1:
+        lower_interval = _summary_page_interval(page_count, detail_duration, app_config)
+        base_interval = max(base_interval, page_count * lower_interval)
+    return max(base_interval, detail_duration)
+
+
+def _max_summary_row_count(mode, value, app_config):
+    if not isinstance(value, list):
+        return 0
+    if mode in {"adsb", "plane-alert"}:
+        settings = app_config["adsb" if mode == "adsb" else "planeAlert"]
+        return _aircraft_summary_window(settings, len(value))
+    if mode == "adsb-records":
+        limit = app_config["adsb"]["recordsLowerRowCount"]
+        available = max((len(board.records) for board in value), default=0)
+        return available if limit is None else min(available, limit)
+    return 0
+
+
+def _aircraft_summary_window(settings, available):
+    limit = settings["lowerRowCount"]
+    return min(available, settings["displayCount"] if limit is None else limit)
+
+
+def _summary_page_interval(page_count, detail_duration, app_config):
+    slide_time = LOWER_ROWS_BLOCK_HEIGHT / app_config["scrollSpeed"]
+    preferred = float(app_config["loopDepartureInterval"])
+    # Fit pages alongside the detail scroll when possible, with a readable hold.
+    nominal_interval = max(slide_time, min(preferred, max(slide_time + 1.0, detail_duration / page_count)))
+    return nominal_interval / LOWER_ROW_CHANGE_RATE
 
 
 def effective_scroll_frame_interval_s(app_config: dict[str, Any]) -> float:
@@ -273,7 +305,7 @@ def mode_entry_count(
     if mode == "plane-alert" and isinstance(value, list):
         return max(1, min(len(value), int(app_config["planeAlert"]["displayCount"])))
     if mode == "adsb-records" and isinstance(value, list):
-        return record_mode_entry_count(value)
+        return max(1, len(value))
     if mode != "train" or not isinstance(value, tuple) or len(value) < 1:
         return 1
 
@@ -633,8 +665,8 @@ def drawSignage(device, width, height, data, *, clear_on_build=True):
         time.monotonic(),
     )
 
-    loop_row_gap = 12
-    loop_block_height = TRAIN_LOOP_BLOCK_HEIGHT
+    loop_row_gap = LOWER_ROW_HEIGHT
+    loop_block_height = LOWER_ROWS_BLOCK_HEIGHT
     loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
 
     def draw_loop_destination(
@@ -708,11 +740,13 @@ def drawSignage(device, width, height, data, *, clear_on_build=True):
                 page.paste(column, (x, 0))
             pages.append(page)
 
+        interval = mode_entry_interval_s("train", config)
+        speed = config["scrollSpeed"]
+
         def render_loop_page(draw, *_):
             current, upcoming, offset = departure_loop_frame(
                 train_loop_elapsed, len(loop_state.departures),
-                float(config["loopDepartureInterval"]), loop_block_height,
-                config["scrollSpeed"],
+                interval, loop_block_height, speed,
             )
             draw.bitmap((0, -offset), pages[current // 2], fill="yellow")
             draw.bitmap((0, loop_block_height - offset), pages[upcoming // 2], fill="yellow")
@@ -740,20 +774,109 @@ def drawSignage(device, width, height, data, *, clear_on_build=True):
     return virtualViewport
 
 
-def renderAdsbSummary(left_text: str, right_text: str, font):
-    def drawText(draw, width, *_):
-        _, _, left_bitmap = cachedBitmapText(left_text, font)
-        right_width, _, right_bitmap = cachedBitmapText(right_text, font)
+def _fit_summary_bitmap(text, text_font, available, *, keep_end=False):
+    if not text or available <= 0:
+        return 0, None
+    text_width, _, bitmap = cachedBitmapText(text, text_font)
+    if text_width <= available:
+        return text_width, bitmap
 
-        draw.bitmap((0, 0), left_bitmap, fill="yellow")
-        if right_text:
+    marker = "..."
+    best_width, _, best_bitmap = cachedBitmapText(marker, text_font)
+    if best_width > available:
+        return 0, None
+
+    low, high = 1, len(text) - 1
+    while low <= high:
+        length = (low + high) // 2
+        candidate = marker + text[-length:].lstrip() if keep_end else text[:length].rstrip() + marker
+        candidate_width, _, candidate_bitmap = cachedBitmapText(candidate, text_font)
+        if candidate_width <= available:
+            best_width, best_bitmap = candidate_width, candidate_bitmap
+            low = length + 1
+        else:
+            high = length - 1
+    return best_width, best_bitmap
+
+
+def renderAdsbSummary(left_text: str, right_text: str, display_font):
+    def drawText(draw, width, *_):
+        left_width = cachedBitmapText(left_text, display_font)[0] if left_text else 0
+        right_width = cachedBitmapText(right_text, display_font)[0] if right_text else 0
+        gap = 4 if left_text and right_text else 0
+        available = max(0, width - gap)
+        # Leave room for the callsign when the right side is too wide.
+        right_budget = min(right_width, available - min(left_width, available // 2))
+        right_width, right_bitmap = _fit_summary_bitmap(right_text, display_font, right_budget, keep_end=True)
+        _, left_bitmap = _fit_summary_bitmap(left_text, display_font, available - right_width)
+
+        if left_bitmap is not None:
+            draw.bitmap((0, 0), left_bitmap, fill="yellow")
+        if right_bitmap is not None:
             draw.bitmap(
-                (max(0, width - right_width), 0),
+                (width - right_width, 0),
                 right_bitmap,
                 fill="yellow",
             )
 
     return drawText
+
+
+def build_summary_row_loop(
+    width: int,
+    rows: list[tuple[str, str | None]],
+    detail_text: str,
+    detail_cycles: int,
+    completion: ScrollCompletion | None,
+) -> snapshot | None:
+    """Build a snapshot that slides through pairs of compact summary rows."""
+    if not rows:
+        return None
+    pages = []
+    for start in range(0, len(rows), 2):
+        page = Image.new("L", (width, LOWER_ROWS_BLOCK_HEIGHT))
+        draw = ImageDraw.Draw(page)
+        for index, (left, right) in enumerate(rows[start:start + 2]):
+            y = index * LOWER_ROW_HEIGHT
+            left_width, _, left_bitmap = cachedBitmapText(left, font)
+            x = max(0, (width - left_width) // 2) if right is None else 0
+            draw.bitmap((x, y), left_bitmap, fill=255)
+            if right:
+                right_width, _, right_bitmap = cachedBitmapText(right, font)
+                draw.bitmap((max(0, width - right_width), y), right_bitmap, fill=255)
+        pages.append(page)
+
+    if len(pages) == 1:
+        def draw_static(draw, *_):
+            draw.bitmap((0, 0), pages[0], fill="yellow")
+
+        return snapshot(width, LOWER_ROWS_BLOCK_HEIGHT, draw_static, interval=STATIC_SNAPSHOT_INTERVAL_S)
+
+    speed = config["scrollSpeed"]
+    detail_duration = scroll_animation_duration_s(
+        detail_text, speed=speed,
+        frame_interval_s=effective_scroll_frame_interval_s(config), cycles=detail_cycles,
+    )
+    interval = _summary_page_interval(len(pages), detail_duration, config)
+    clock = TrainPageClock(interval)
+    if completion is not None:
+        completion.lower_rows_pending = True
+
+    def draw_loop(draw, *_):
+        elapsed = clock.sample(render_frame_time)
+        if completion is not None and clock.completed_pages >= len(pages):
+            completion.lower_rows_pending = False
+            if completion.complete:
+                draw.bitmap((0, 0), pages[-1], fill="yellow")
+                return
+        current, upcoming, offset = departure_loop_frame(
+            elapsed, len(rows), interval, LOWER_ROWS_BLOCK_HEIGHT, speed,
+        )
+        draw.bitmap((0, -offset), pages[current // 2], fill="yellow")
+        if offset:
+            draw.bitmap((0, LOWER_ROWS_BLOCK_HEIGHT - offset), pages[upcoming // 2], fill="yellow")
+
+    return snapshot(width, LOWER_ROWS_BLOCK_HEIGHT, draw_loop, interval=SCROLL_SNAPSHOT_INTERVAL_S)
 
 
 def renderAdsbBearing(aircraft):
@@ -797,9 +920,6 @@ def drawAdsbSignage(
     scroll_template = config["adsb"]["scrollTemplate"]
     next_left_template = config["adsb"]["nextLeftTemplate"]
     next_right_template = config["adsb"]["nextRightTemplate"]
-    loop_row_gap = 12
-    loop_block_height = loop_row_gap * 2
-    loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
 
     display_aircraft = aircraft[: config["adsb"]["displayCount"]]
     if entry_index is None:
@@ -844,72 +964,25 @@ def drawAdsbSignage(
             timing=getattr(device, "scroll_timing", None),
             pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
-        interval=loop_frame_interval,
+        interval=SCROLL_SNAPSHOT_INTERVAL_S,
     )
 
-    loop_departures = select_secondary_aircraft_display_rows(
-        display_aircraft,
+    remaining = select_secondary_aircraft_display_rows(
+        aircraft[:aircraft_snapshot_limit(config["adsb"])],
         featured_index,
+        window=_aircraft_summary_window(config["adsb"], len(aircraft)),
     )
-
-    loop_display_rows = [
-        (
-            position,
-            plane,
-            (
-                config["transport"]["lastLineText"]
-                if plane is None
-                else build_aircraft_template_text(
-                    next_left_template,
-                    plane,
-                    position,
-                )
-            ),
-            "" if plane is None else build_aircraft_template_text(
-                next_right_template,
-                plane,
-                position,
-            ),
+    rows = [
+        (config["transport"]["lastLineText"], None)
+        if plane is None
+        else (
+            build_aircraft_template_text(next_left_template, plane, position),
+            build_aircraft_template_text(next_right_template, plane, position),
         )
-        for position, plane in loop_departures
+        for position, plane in remaining
     ]
+    rowThree = build_summary_row_loop(width, rows, scroll_text, SCROLL_REQUIRED_CYCLES, scroll_completion)
 
-    def get_adsb_loop_render_state():
-        return loop_display_rows
-
-    def render_adsb_loop_block() -> Callable[..., None]:
-        def drawText(draw: ImageDraw.ImageDraw, width: int, *_: Any) -> None:
-            current = get_adsb_loop_render_state()
-            for idx, (_position, plane, left_text, right_text) in enumerate(current):
-                y_offset = idx * loop_row_gap
-                left_width, _, left_bitmap = cachedBitmapText(left_text, font)
-                if plane is None:
-                    draw.bitmap(
-                        (max(0, (width - left_width) / 2), y_offset),
-                        left_bitmap,
-                        fill="yellow",
-                    )
-                    continue
-
-                draw.bitmap((0, y_offset), left_bitmap, fill="yellow")
-                if not right_text:
-                    continue
-                right_width, _, right_bitmap = cachedBitmapText(right_text, font)
-                draw.bitmap(
-                    (max(0, width - right_width), y_offset),
-                    right_bitmap,
-                    fill="yellow",
-                )
-
-        return drawText
-
-    if len(loop_display_rows) > 0:
-        rowThree = snapshot(
-            width,
-            loop_block_height,
-            render_adsb_loop_block(),
-            interval=STATIC_SNAPSHOT_INTERVAL_S,
-        )
     rowTime = snapshot(
         width,
         14,
@@ -924,7 +997,7 @@ def drawAdsbSignage(
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
-    if len(loop_display_rows) > 0:
+    if rowThree is not None:
         virtualViewport.add_hotspot(rowThree, (0, 24))
 
     virtualViewport.add_hotspot(rowTime, (0, 50))
@@ -953,25 +1026,10 @@ def drawAdsbRecordsSignage(
     virtualViewport = viewport(device, width=width, height=height)
     width = virtualViewport.width
     firstFont = fontBold if config['firstDepartureBold'] else font
-    loop_row_gap = 12
-    loop_block_height = loop_row_gap * 2
-    loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
-
-    entry_interval = mode_entry_interval_s("adsb-records", config, boards)
-    page_elapsed_s = mode_elapsed_s if mode_elapsed_s is not None else time.monotonic()
-    board, record_rows = select_record_display_page(
-        boards,
-        page_elapsed_s,
-        entry_interval,
-        entry_index=entry_index,
-    )
-    if board is None:
-        return drawBlankSignage(
-            device,
-            width=width,
-            height=height,
-            departureStation="No ADS-B records",
-        )
+    if entry_index is None:
+        elapsed = mode_elapsed_s if mode_elapsed_s is not None else time.monotonic()
+        entry_index = int(elapsed // mode_entry_interval_s("adsb-records", config, boards))
+    board = boards[entry_index % len(boards)]
 
     top_left_text = board.title
     top_right_text = f"{board.observation_count} hits"
@@ -993,44 +1051,15 @@ def drawAdsbRecordsSignage(
             timing=getattr(device, "scroll_timing", None),
             pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
-        interval=loop_frame_interval,
+        interval=SCROLL_SNAPSHOT_INTERVAL_S,
     )
 
-    def render_records_block() -> Callable[..., None]:
-        def drawText(draw: ImageDraw.ImageDraw, width: int, *_: Any) -> None:
-            if not record_rows:
-                text_width, _, bitmap = cachedBitmapText(
-                    "Collecting first records",
-                    font,
-                )
-                draw.bitmap(
-                    (max(0, (width - text_width) / 2), 0),
-                    bitmap,
-                    fill="yellow",
-                )
-                return
-            for idx, record in enumerate(record_rows):
-                y_offset = idx * loop_row_gap
-                left_text = format_record_line(record)
-                right_text = record.aircraft_type
-                _, _, left_bitmap = cachedBitmapText(left_text, font)
-                draw.bitmap((0, y_offset), left_bitmap, fill="yellow")
-                if not right_text:
-                    continue
-                right_width, _, right_bitmap = cachedBitmapText(right_text, font)
-                draw.bitmap(
-                    (max(0, width - right_width), y_offset),
-                    right_bitmap,
-                    fill="yellow",
-                )
-
-        return drawText
-
-    rowThree = snapshot(
-        width,
-        loop_block_height,
-        render_records_block(),
-        interval=STATIC_SNAPSHOT_INTERVAL_S,
+    limit = config["adsb"]["recordsLowerRowCount"]
+    rows = [(format_record_line(record), record.aircraft_type) for record in board.records[:limit]]
+    if not rows and limit != 0:
+        rows = [("Collecting first records", None)]
+    rowThree = build_summary_row_loop(
+        width, rows, scroll_text, mode_scroll_required_cycles("adsb-records"), scroll_completion,
     )
     rowTime = snapshot(
         width,
@@ -1045,7 +1074,8 @@ def drawAdsbRecordsSignage(
 
     virtualViewport.add_hotspot(rowOne, (0, 0))
     virtualViewport.add_hotspot(rowTwo, (0, 12))
-    virtualViewport.add_hotspot(rowThree, (0, 24))
+    if rowThree is not None:
+        virtualViewport.add_hotspot(rowThree, (0, 24))
     virtualViewport.add_hotspot(rowTime, (0, 50))
 
     return virtualViewport
@@ -1097,9 +1127,6 @@ def drawPlaneAlertSignage(
     scroll_template = config["planeAlert"]["scrollTemplate"]
     next_left_template = config["planeAlert"]["nextLeftTemplate"]
     next_right_template = config["planeAlert"]["nextRightTemplate"]
-    loop_row_gap = 12
-    loop_block_height = loop_row_gap * 2
-    loop_frame_interval = SCROLL_SNAPSHOT_INTERVAL_S
 
     if entry_index is None:
         featured_index = select_featured_plane_alert_index(
@@ -1143,74 +1170,24 @@ def drawPlaneAlertSignage(
             timing=getattr(device, "scroll_timing", None),
             pause_device=device if hasattr(device, "record_pause_until") else None,
         ),
-        interval=loop_frame_interval,
+        interval=SCROLL_SNAPSHOT_INTERVAL_S,
     )
 
-    loop_departures = select_secondary_plane_alert_display_rows(
-        display_alerts,
+    remaining = select_secondary_plane_alert_display_rows(
+        alerts[:aircraft_snapshot_limit(config["planeAlert"])],
         featured_index,
+        window=_aircraft_summary_window(config["planeAlert"], len(alerts)),
     )
-
-    loop_display_rows = [
-        (
-            position,
-            alert,
-            (
-                config["transport"]["lastLineText"]
-                if alert is None
-                else build_plane_alert_template_text(
-                    next_left_template,
-                    alert,
-                    position,
-                )
-            ),
-            "" if alert is None else build_plane_alert_template_text(
-                next_right_template,
-                alert,
-                position,
-            ),
+    rows = [
+        (config["transport"]["lastLineText"], None)
+        if alert is None
+        else (
+            build_plane_alert_template_text(next_left_template, alert, position),
+            build_plane_alert_template_text(next_right_template, alert, position),
         )
-        for position, alert in loop_departures
+        for position, alert in remaining
     ]
-
-    def get_plane_alert_loop_render_state() -> list[
-        tuple[int | None, Any | None, str, str]
-    ]:
-        return loop_display_rows
-
-    def render_plane_alert_loop_block() -> Callable[..., None]:
-        def drawText(draw: ImageDraw.ImageDraw, width: int, *_: Any) -> None:
-            current = get_plane_alert_loop_render_state()
-            for idx, (_position, alert, left_text, right_text) in enumerate(current):
-                y_offset = idx * loop_row_gap
-                left_width, _, left_bitmap = cachedBitmapText(left_text, font)
-                if alert is None:
-                    draw.bitmap(
-                        (max(0, (width - left_width) / 2), y_offset),
-                        left_bitmap,
-                        fill="yellow",
-                    )
-                    continue
-
-                draw.bitmap((0, y_offset), left_bitmap, fill="yellow")
-                if not right_text:
-                    continue
-                right_width, _, right_bitmap = cachedBitmapText(right_text, font)
-                draw.bitmap(
-                    (max(0, width - right_width), y_offset),
-                    right_bitmap,
-                    fill="yellow",
-                )
-
-        return drawText
-
-    if len(loop_display_rows) > 0:
-        rowThree = snapshot(
-            width,
-            loop_block_height,
-            render_plane_alert_loop_block(),
-            interval=STATIC_SNAPSHOT_INTERVAL_S,
-        )
+    rowThree = build_summary_row_loop(width, rows, scroll_text, SCROLL_REQUIRED_CYCLES, scroll_completion)
 
     rowTime = snapshot(
         width,
@@ -1226,7 +1203,7 @@ def drawPlaneAlertSignage(
     virtualViewport.add_hotspot(rowOneA, (0, 0))
     virtualViewport.add_hotspot(rowTwoB, (0, 12))
 
-    if len(loop_display_rows) > 0:
+    if rowThree is not None:
         virtualViewport.add_hotspot(rowThree, (0, 24))
 
     virtualViewport.add_hotspot(rowTime, (0, 50))
@@ -1634,7 +1611,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                     if (
                         modeState.active_mode in SCROLL_SYNCED_MODES
                         and activeScrollCompletion is not None
-                        and activeScrollCompletion.complete
+                        and activeScrollCompletion.entry_complete
                     ):
                         syncedEntryIndex += 1
                         activeScrollCompletion = None
@@ -1642,7 +1619,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                     can_switch_mode = transition_state is None and not (
                         modeState.active_mode in SCROLL_SYNCED_MODES
                         and activeScrollCompletion is not None
-                        and not activeScrollCompletion.complete
+                        and not activeScrollCompletion.entry_complete
                     )
                     if can_switch_mode and run_count is not None:
                         active_mode = modeState.active_mode
@@ -1768,7 +1745,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                                 or timeNow - timeAtStart >= refreshInterval
                             )
                         else:
-                            shouldRedraw = activeScrollCompletion.complete
+                            shouldRedraw = activeScrollCompletion.entry_complete
                     if transition_state is not None:
                         shouldRedraw = False
 
@@ -1792,10 +1769,18 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                             else:
                                 fallback = displayCaches["train"].snapshot(now_monotonic).display_value
                                 with log_operation_timing(f"{modeState.active_mode}.build_view", timing_enabled):
+                                    view_snapshot = active_snapshot
+                                    if (modeState.active_mode == "adsb" and active_snapshot
+                                            and config["adsb"]["routeLookupEnabled"]):
+                                        # The cycle holds the aircraft order while route lookups finish.
+                                        view_snapshot = route_cache.apply(
+                                            active_snapshot, config["adsb"], now=now_monotonic,
+                                            request_missing=False,
+                                        )
                                     virtual, virtual1_candidate, activeScrollCompletion = draw_cached_mode(
                                         device, device1 if config["dualScreen"] else None,
                                         widgetWidth, widgetHeight, modeState.active_mode,
-                                        active_snapshot, syncedEntryIndex,
+                                        view_snapshot, syncedEntryIndex,
                                         now_monotonic - modeState.last_switch, fallback,
                                     )
                             prepared_train = None

@@ -1,4 +1,5 @@
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import json
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from adsb import AdsbRoute, parse_aircraft
 from adsb_records import (
-    AdsbRecordBoard, backup_adsb_record_store, load_adsb_record_boards,
+    AdsbMetricRecord, AdsbRecordBoard, backup_adsb_record_store, load_adsb_record_boards,
     trim_adsb_record_store, update_adsb_record_store,
 )
 from bitmap_cache import BitmapTextCache
@@ -217,7 +218,55 @@ def test_route_cache_returns_local_data_without_waiting_for_lookup():
     assert cache.apply(aircraft, config, now=0)[0].route == ""
     key = (config["routeApiUrl"], "iata", "abc", "BAW1")
     executor.future.set_result(([(key, "BAW1")], {"BAW1": AdsbRoute("BAW1", "LHR", "JFK")}))
-    assert cache.apply(aircraft, config, now=1)[0].route == "LHR-JFK"
+    assert cache.apply(aircraft, config, now=1, request_missing=False)[0].route == "LHR-JFK"
+    assert aircraft[0].route == ""
+    assert cache.apply(aircraft, config, now=301, request_missing=False)[0].route == ""
+    assert cache.future is None
+
+
+@pytest.mark.parametrize("primary", ["empty", "partial", "timeout"])
+def test_route_lookup_uses_standing_data_for_missing_callsigns(monkeypatch, primary):
+    import route_cache
+    from adsb import build_detail_text
+
+    aircraft = parse_aircraft({"aircraft": [
+        {"hex": "abc", "flight": "BAW117", "lat": 51, "lon": 0, "seen": 1},
+        {"hex": "def", "flight": "ITY110", "lat": 51, "lon": 0.1, "seen": 1},
+        {"hex": "123", "flight": "UNKN123", "lat": 51, "lon": 0.2, "seen": 1},
+    ]}, 51, 0, 30, None, None, 3)
+    config = {"routeApiUrl": "https://example.test", "routeDisplay": "iata",
+              "routeFetchTimeout": 2, "userAgent": "test"}
+    cache = RouteCache(ImmediateExecutor())
+
+    def fetch_primary(*args, **kwargs):
+        if primary == "timeout":
+            raise requests.Timeout()
+        if primary == "partial":
+            return [{"callsign": "BAW117", "_airport_codes_iata": "LHR-JFK"}]
+        return []
+
+    urls = []
+    def fetch_standing(url, **kwargs):
+        urls.append(url)
+        callsign = Path(url).stem
+        result = requests.Response()
+        result.status_code = 404 if callsign == "UNKN123" else 200
+        codes = {"BAW117": "LHR-JFK", "ITY110": "FCO-AMS"}
+        result._content = json.dumps({"callsign": callsign, "_airport_codes_iata": codes.get(callsign, "")}).encode()
+        return result
+
+    monkeypatch.setattr(route_cache, "fetch_route_lookup_json", fetch_primary)
+    monkeypatch.setattr(cache.http, "get", fetch_standing)
+    assert [entry.route for entry in cache.apply(aircraft, config, now=0)] == ["", "", ""]
+    enriched = cache.apply(aircraft, config, now=1, request_missing=False)
+    assert [entry.route for entry in enriched] == ["LHR-JFK", "FCO-AMS", ""]
+    assert build_detail_text(enriched[0]).startswith("LHR-JFK  ")
+    expected_paths = ["IT/ITY110.json", "UN/UNKN123.json"]
+    if primary != "partial":
+        expected_paths.insert(0, "BA/BAW117.json")
+    assert urls == [f"{route_cache.STANDING_ROUTES_URL}/{path}" for path in expected_paths]
+    cache.apply(aircraft, config, now=5)
+    assert cache.future is None
 
 
 def test_plane_alert_reuses_identical_history(monkeypatch):
@@ -352,6 +401,174 @@ def test_all_modes_render_headless_on_two_screens(monkeypatch, mode, smooth_hori
     monkeypatch.setattr(main, "draw_cached_mode", track)
     main.main(max_frames=10)
     assert mode in calls
+
+
+@pytest.mark.parametrize("mode", ["adsb", "plane-alert", "adsb-records"])
+def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode):
+    import main
+
+    monkeypatch.setenv("adsbDisplayCount", "5")
+    monkeypatch.setenv("planeAlertDisplayCount", "5")
+    monkeypatch.setenv("scrollSpeed", "24")
+    monkeypatch.setenv("loopDepartureInterval", "2")
+    monkeypatch.setattr(main, "config", loadConfig(), raising=False)
+    main.config["adsb"].update(nextLeftTemplate="Aircraft {position}", nextRightTemplate="")
+    main.config["planeAlert"].update(nextLeftTemplate="Alert {position}", nextRightTemplate="")
+    font = main.makeFont("Dot Matrix Regular.ttf", 10)
+    monkeypatch.setattr(main, "font", font, raising=False)
+    monkeypatch.setattr(main, "fontBold", font, raising=False)
+
+    if mode == "adsb":
+        value = parse_aircraft({"aircraft": [
+            {"hex": f"{i:06x}", "lat": 51, "lon": i / 100, "seen": 1}
+            for i in range(5)
+        ]}, 51, 0, 30, None, None, 5)
+    elif mode == "plane-alert":
+        value = parse_plane_alerts([
+            {"hex": f"{i:06x}", "timestamp": f"2026-07-01T12:0{i}:00Z"}
+            for i in range(5)
+        ], None, 5)
+    else:
+        metrics = [
+            AdsbMetricRecord(f"metric{i}", f"Record {i}", i, "ft", f"TEST{i}", "A320", 0)
+            for i in range(5)
+        ]
+        value = [AdsbRecordBoard("day", "Last 24 Hours", 5, metrics)]
+        assert main.mode_entry_count(mode, value, main.config) == 1
+
+    device = main.ssd1322(main.noop(), width=256, height=64)
+    view, _, completion = main.draw_cached_mode(device, None, 256, 64, mode, value, 0, 0, None)
+    lower = next(widget for widget, xy in view._hotspots if xy == (0, 24))
+
+    def sample(now):
+        frame = Image.new("L", lower.size)
+        monkeypatch.setattr(main, "render_frame_time", now)
+        lower.paste_into(frame, (0, 0))
+        return frame
+
+    for _ in range(completion.required_cycles):
+        completion.mark_cycle_complete()
+    first = sample(0.0)
+    assert sample(1.5).tobytes() == first.tobytes()
+    midway = sample(2.0)
+    second = sample(2.5)
+    assert first.tobytes() != second.tobytes()
+    assert midway.crop((0, 0, 256, 12)).tobytes() == first.crop((0, 12, 256, 24)).tobytes()
+    assert midway.crop((0, 12, 256, 24)).tobytes() == second.crop((0, 0, 256, 12)).tobytes()
+    final = sample(5.0)
+    assert final.crop((0, 0, 256, 12)).getbbox()
+    assert final.crop((0, 12, 256, 24)).getbbox() is None
+    assert not completion.entry_complete
+    assert sample(7.5).tobytes() == final.tobytes()
+    assert completion.entry_complete
+
+
+def test_adsb_headline_keeps_left_and_right_text_apart(monkeypatch):
+    import main
+
+    bold = main.makeFont("Dot Matrix Bold.ttf", 10)
+    bitmap_text = {}
+    cached_text = main.cachedBitmapText
+
+    def track_bitmap(text, text_font):
+        result = cached_text(text, text_font)
+        bitmap_text[id(result[2])] = text
+        return result
+
+    class Draw:
+        def __init__(self):
+            self.blocks = []
+
+        def bitmap(self, position, bitmap, **kwargs):
+            self.blocks.append((position[0], bitmap.width, bitmap_text[id(bitmap)]))
+
+    monkeypatch.setattr(main, "cachedBitmapText", track_bitmap)
+    width = 256
+    draw = Draw()
+    main.renderAdsbSummary("1st  BAW117", "B77W  460kt  12nm  38000ft", bold)(draw, width)
+    assert [block[2] for block in draw.blocks] == ["1st  BAW117", "B77W  460kt  12nm  38000ft"]
+
+    draw = Draw()
+    main.renderAdsbSummary(
+        "1st  BAW117  London Heathrow-New York John F Kennedy",
+        "Boeing 777-300ER  460kt  12nm  38000ft",
+        bold,
+    )(draw, width)
+    left, right = draw.blocks
+    assert left[2].startswith("1st  BAW117") and left[2].endswith("...")
+    assert right[2].startswith("...") and right[2].endswith("38000ft")
+    assert left[0] + left[1] + 4 <= right[0]
+    assert right[0] + right[1] == width
+
+
+@pytest.mark.parametrize("mode", ["adsb", "plane-alert", "adsb-records"])
+def test_lower_row_limits_are_independent_of_featured_entries(monkeypatch, mode):
+    import data_sources
+    import main
+
+    for key, value in {
+        "transportModes": "adsb,plane-alert",
+        "adsbHomeLat": "51", "adsbHomeLon": "0", "adsbMaxDistanceNm": "",
+        "adsbMinAltitudeFt": "", "adsbRouteLookupEnabled": "False",
+        "adsbDisplayCount": "5", "adsbLowerRowCount": "10",
+        "planeAlertDisplayCount": "5", "planeAlertLowerRowCount": "10",
+        "adsbRecordsLowerRowCount": "3",
+    }.items():
+        monkeypatch.setenv(key, value)
+    config = loadConfig()
+    monkeypatch.setattr(main, "config", config, raising=False)
+    font = main.makeFont("Dot Matrix Regular.ttf", 10)
+    monkeypatch.setattr(main, "font", font, raising=False)
+    monkeypatch.setattr(main, "fontBold", font, raising=False)
+    config["adsb"].update(topLeftTemplate="Aircraft {position}", nextLeftTemplate="Aircraft {position}")
+    config["planeAlert"].update(topLeftTemplate="Alert {position}", nextLeftTemplate="Alert {position}")
+
+    if mode == "adsb":
+        payload = {"aircraft": [
+            {"hex": f"{i:06x}", "lat": 51, "lon": i / 100, "seen": 1}
+            for i in range(20)
+        ]}
+        monkeypatch.setattr(data_sources, "fetch_aircraft_json", lambda *a, **kw: payload)
+        observations = []
+        monkeypatch.setattr(data_sources, "save_aircraft_records", lambda _, aircraft, *a: observations.extend(aircraft))
+        entries = data_sources.loadAdsbData(config["adsb"])
+        assert observations == entries[:5]
+        label = "Aircraft"
+    elif mode == "plane-alert":
+        payload = [{"hex": f"{i:06x}", "index": i} for i in range(20)]
+        monkeypatch.setattr(data_sources, "fetch_plane_alert_json", lambda *a, **kw: payload)
+        entries = data_sources.loadPlaneAlertData(config["planeAlert"])
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(payload).encode()
+        with closing(PlaneAlertHistoryCache()) as history:
+            monkeypatch.setattr(history.http, "get", lambda *a, **kw: response)
+            assert data_sources.loadPlaneAlertData(config["planeAlert"], history) == entries
+        label = "Alert"
+    else:
+        records = [
+            AdsbMetricRecord(f"metric{i}", f"Record {i}", i, "ft", f"TEST{i}", "A320", 0)
+            for i in range(8)
+        ]
+        entries = [AdsbRecordBoard("day", "Last 24 Hours", 8, records)]
+
+    if mode != "adsb-records":
+        assert len(entries) == 15
+        assert main.mode_entry_count(mode, entries, config) == 5
+
+    featured = []
+    lower_rows = []
+    monkeypatch.setattr(main, "renderAdsbSummary", lambda left, *_: featured.append(left))
+    monkeypatch.setattr(main, "build_summary_row_loop", lambda _, rows, *a: lower_rows.extend(rows))
+    device = main.ssd1322(main.noop(), width=256, height=64)
+    main.draw_cached_mode(device, None, 256, 64, mode, entries, 4, 0, None)
+
+    if mode == "adsb-records":
+        assert featured == ["Last 24 Hours"]
+        assert len(lower_rows) == 3
+    else:
+        assert featured == [f"{label} 5"]
+        assert [left for left, _ in lower_rows] == [f"{label} {i}" for i in range(6, 16)]
 
 
 def test_cycle_mode_rotates_after_completed_entries_not_estimate(monkeypatch):
