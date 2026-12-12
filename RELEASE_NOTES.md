@@ -4,7 +4,7 @@
 - The Balena app definition lists `adsbTopLeftTemplate` and `adsbTopRightTemplate` for customising the top line.
 - The README lists the four display modes, the settings by prefix, and all 41 ADS-B template placeholders.
 - The Python 3.12 suite passed 173 tests, including legacy settings, precedence, local-time handling, and headless ADS-B headline rendering.
-- The Balena trial migrated 27 fleet settings and five device overrides. The older release retains its legacy settings as device overrides. During the fleet cleanup the trial service restarted several times and the OLED was reported blank. Logs then showed v0.7.11 rendering at about 26 FPS outside the configured blanking window. Physical OLED verification is pending.
+- The Balena trial migrated 27 fleet settings and five device overrides. The older release retains its legacy settings as device overrides. During the fleet cleanup the trial service restarted several times and the OLED went blank. Logs then showed v0.7.11 rendering at about 26 FPS, and the operator confirmed the OLED recovered.
 
 # Release 0.7.10 — readable ADS-B headlines
 
