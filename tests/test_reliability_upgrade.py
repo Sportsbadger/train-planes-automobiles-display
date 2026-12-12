@@ -463,6 +463,31 @@ def test_lower_rows_slide_through_every_pair_before_advancing(monkeypatch, mode)
     assert completion.entry_complete
 
 
+def test_adsb_headline_renders_fields_from_environment(monkeypatch):
+    import main
+
+    monkeypatch.setenv("adsbTopLeftTemplate", "{display_name} {aircraft_type}")
+    monkeypatch.setenv("adsbTopRightTemplate", "{altitude} {ground_speed}")
+    monkeypatch.setattr(main, "config", loadConfig(), raising=False)
+    display_font = main.makeFont("Dot Matrix Regular.ttf", 10)
+    monkeypatch.setattr(main, "font", display_font, raising=False)
+    monkeypatch.setattr(main, "fontBold", display_font, raising=False)
+    aircraft = parse_aircraft({"aircraft": [{
+        "hex": "abc123", "flight": "BAW117", "t": "B77W", "gs": 460, "alt_baro": 38000,
+        "lat": 51, "lon": 0, "seen": 1,
+    }]}, 51, 0, 30, None, None, 1)
+
+    device = main.ssd1322(main.noop(), width=256, height=64)
+    view = main.drawAdsbSignage(device, 256, 64, aircraft, entry_index=0)
+    row = next(widget for widget, position in view._hotspots if position == (0, 0))
+    rendered = Image.new("L", row.size)
+    row.paste_into(rendered, (0, 0))
+    expected = Image.new("L", row.size)
+    expected_row = main.snapshot(256, 10, main.renderAdsbSummary("BAW117 B77W", "38000ft gs 460kt", display_font))
+    expected_row.paste_into(expected, (0, 0))
+    assert rendered.tobytes() == expected.tobytes()
+
+
 def test_adsb_headline_keeps_left_and_right_text_apart(monkeypatch):
     import main
 

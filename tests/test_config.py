@@ -204,6 +204,52 @@ def test_new_transport_names_override_legacy_names(monkeypatch):
     assert config["transport"]["intermissionDuration"] == 5.0
 
 
+def test_prefixed_settings_override_legacy_names(monkeypatch):
+    for name, value in {
+        "targetFPS": "30",
+        "systemTargetFPS": "45",
+        "scrollSpeed": "30",
+        "systemScrollSpeed": "35.5",
+        "firstDepartureBold": "True",
+        "systemFirstEntryBold": "False",
+        "departureStation": "PAD",
+        "trainDepartureStation": "YAE",
+        "apiKey": "old-placeholder",
+        "trainApiKey": "new-placeholder",
+        "loopDepartureCount": "10",
+        "trainLoopDepartureCount": "6",
+        "loopDepartureInterval": "10",
+        "systemLowerRowInterval": "12",
+        "transportModes": "train",
+        "systemModes": "adsb,plane-alert",
+        "modeRunCount": "2",
+        "transportModeCycleCount": "3",
+        "systemModeCycleCount": "",
+        "intermissionDuration": "3",
+        "transportTransitionDurationSeconds": "4",
+        "systemTransitionDurationSeconds": "5",
+        "TZ": "Europe/London",
+        "systemTimeZone": "America/New_York",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    config = loadConfig()
+    assert config["targetFPS"] == 45
+    assert config["scrollSpeed"] == 35.5
+    assert config["firstDepartureBold"] is False
+    assert config["journey"]["departureStation"] == "YAE"
+    assert config["api"]["apiKey"] == "new-placeholder"
+    assert config["loopDepartureCount"] == 6
+    assert config["loopDepartureInterval"] == 12
+    assert config["transport"]["modes"] == "adsb,plane-alert"
+    assert config["adsb"]["enabled"] is True
+    assert config["planeAlert"]["enabled"] is True
+    assert config["transport"]["modeCycleCount"] is None
+    assert config["transport"]["transitionDurationSeconds"] == 5.0
+    assert config["timeZone"].key == "America/New_York"
+    assert config["planeAlert"]["displayTimezone"] == "America/New_York"
+
+
 def test_plane_alert_display_count_caps_at_latest_30(monkeypatch):
     monkeypatch.setenv("planeAlertDisplayCount", "99")
 

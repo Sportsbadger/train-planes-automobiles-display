@@ -1,17 +1,23 @@
 # Project handover — Train, Planes and Automobiles Display
 
-**Updated:** 2026-12-07
-**Repository:** https://github.com/Sportsbadger/train-planes-automobiles-display  
-**Working branch:** `Main4` (default; note the capital M)  
-**Baseline before this change:** `0712cff71c644f94a7a9fcf2f622c018d394b2d8`, merged PR #38.
+- **Updated** 2026-12-12
+- **Repository** https://github.com/Sportsbadger/train-planes-automobiles-display
+- **Default branch** `Main4`
+- **GitHub baseline** v0.7.10, merged PR #46
+- **Current development and device trial** v0.7.11
 
 This is the starting point for a future developer or AI session. Read this file, the [configuration guide](docs/04-configuration.md), and [CODE_REVIEW.md](CODE_REVIEW.md) before making changes. Treat the source and current Balena release as authoritative; do not assume the deployed code always matches GitHub HEAD.
 
-## Latest upgrade: v0.7.0
+## Progress through v0.7.11
 
-See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the reliability/performance upgrade and verification checklist. The user approved priorities 1–6, 8–14, 16, 18–24 from the backlog, and explicitly deferred 7, 15 and 17. The original Zero-to-Zero-2-W intermittent screen blanking was traced to a poor ground solder joint and resolved by re-soldering; it was not a software crash.
+| Versions | Changes |
+|---|---|
+| v0.7.0–v0.7.5 | Source reliability, cached rendering, SQLite ADS-B records, background observation writes and optional one-pixel horizontal pacing. |
+| v0.7.6–v0.7.8 | Lower rows slide through pairs in the aircraft, Watchlist and Stats modes. Separate limits control featured and lower-row entries. Pair changes are 20% less frequent, with the extra time spent reading the rows. |
+| v0.7.9–v0.7.10 | A standing-data callsign lookup fills missing routes. The route appears in the scrolling details, and long headline text is shortened to keep both sides readable. |
+| v0.7.11 | Consistent Balena variable prefixes with legacy aliases, two ADS-B headline templates listed in the app definition, and a README reference for all 41 ADS-B placeholders. |
 
-Important migration: the existing JSON records setting now resolves to a sibling SQLite file, with one-time import. Keep the legacy JSON and back up the new database off-device. Do not change the existing /data volume mount without checking persistence. Set `planeAlertTimeOffset=0` with `TZ=Europe/London` for automatic UK daylight-saving handling. The new CI performs Python tests and ARMv6/ARM64 container builds without deploying. The merged release and actual Balena deployment must be verified separately.
+See the [release notes](RELEASE_NOTES.md) for the change and verification log. The existing JSON records setting resolves to a sibling SQLite file with a one-time import. Keep the legacy JSON and back up the database off-device before changing the persistent `/data` mount.
 
 ## What the application does
 
@@ -20,52 +26,49 @@ A Raspberry Pi drives a 256×64 SSD1322 SPI OLED miniature departure board (one 
 | Mode | Data source | Behavior |
 |---|---|---|
 | `train` | National Rail OpenLDBWS SOAP | Next departure, destination, calling points, time, status, platform and rotating subsequent departures. |
-| `adsb` | Local readsb/tar1090 `aircraft.json` | Nearest filtered aircraft, detail scrolling, optional route enrichment via adsb.lol, followed by subsequent aircraft. |
-| `adsb-records` | Local persistent JSON | 24-hour, 7-day and/or all-time extreme metrics, paginated into pairs. Currently samples display-selected aircraft, not the whole receiver feed. |
-| `plane-alert` | docker-planefence Plane-Alert NDJSON stream | Latest alert rows, summary, details, category and time. Legacy query URLs are translated. |
+| `adsb` | Local readsb/tar1090 `aircraft.json` | Nearest filtered aircraft, configurable headline and scroll, rotating lower rows and optional route enrichment. |
+| `adsb-records` | Local persistent SQLite | 24-hour, 7-day and all-time extreme metrics in rotating pairs. Samples the aircraft selected for the main display. |
+| `plane-alert` | docker-planefence Plane-Alert NDJSON stream | Featured Watchlist alert and rotating lower rows. Legacy query URLs are translated. |
 
 The screen shows a transition image between modes. It uses a background refresh executor, cached results, bitmap-cached text, and scroll completion synchronization. A missing aircraft/alert source can fall back to train mode. Data and credentials must be supplied by the operator.
 
 ## Hardware / deployment context
 
-- The primary display Pi has been upgraded from Raspberry Pi Zero v1 to Zero 2 W (64-bit BalenaOS). Both were registered in the same fleet; the original was offline during the December 2026 configuration update. The receiver running readsb/planefence is a separate device on the local network.
-- Balena handles board/device type; application values should not depend on the Pi CPU model. The OLED wiring and mounts are in the hardware documentation.
-- Balena fleet variables were cleaned up: current `transportModeCycleCount`, `transportModeDurationSeconds`, `transportTransitionDurationSeconds`, corrected `adsbRouteApiUrl`, stricter ADS-B age, shorter route timeout, direct live Plane-Alert URL and winter time offset. Obsolete `alerts*` variables were removed. The update was verified in Balena; deployment of this new scroll code is a separate step.
-- Keep fleet and device overrides distinct: a device override takes precedence. Do not put API keys, exact receiver/home locations, private network URLs, device IDs or credentials in the public repository.
+- The fleet has an original Raspberry Pi and a Pi Zero 2 W. The original Pi was online for the v0.7.11 draft trial. The Zero 2 W was offline on an older release at the last check. The receiver running readsb and Plane-Alert is a separate device.
+- Balena handles the board type. The hardware guide documents the OLED wiring and mounts. A past intermittent blanking issue was resolved by re-soldering a poor ground joint.
+- The v0.7.11 migration moved 27 fleet settings to their prefixed names and renamed five overrides on the trial device. Balena verified the values before the duplicate fleet names were removed. The older Pi retains equivalent legacy variables at device scope so it can reconnect on its current release.
+- Balena applies device overrides to the same variable name. The app then prefers the new name when both a canonical name and an alias reach it. Copy device overrides before adding new fleet defaults. When upgrading the older Pi, compare its legacy values with the new fleet settings and migrate any intended device differences before removing those aliases.
+- Keep deployment secrets, device identifiers and installation-specific endpoints in Balena.
 
 ## Key settings to remember
 
 Names are case-sensitive. Example values (not a complete copy of any private configuration):
 
 ```ini
-TZ=Europe/London
-transportModes=train,adsb,adsb-records,plane-alert
-transportFallbackMode=train
-transportModeCycleCount=1
-transportModeDurationSeconds=60
-transportTransitionDurationSeconds=5
-targetFPS=70
-scrollSpeed=30
-loopDepartureInterval=10
-loopDepartureCount=5
+systemTimeZone=Europe/London
+systemModes=train,adsb,adsb-records,plane-alert
+systemFallbackMode=train
+systemModeCycleCount=1
+systemTargetFPS=30
+systemScrollSpeed=30
+systemSmoothHorizontalScroll=True
+systemLowerRowInterval=10
+trainLoopDepartureCount=10
 adsbDisplayCount=5
-adsbMaxAgeSeconds=30
-adsbRefreshTime=10
+adsbLowerRowCount=10
 adsbRouteLookupEnabled=True
-adsbRouteApiUrl=https://api.adsb.lol/api/0/routeset
-adsbRouteFetchTimeout=4
 adsbRouteDisplay=iata
-adsbRecordsWindows=24hrs
+adsbRecordsWindows=24hr,7 day,All Time
 adsbRecordsStorePath=/data/adsb-records.json
 planeAlertDisplayCount=5
-planeAlertRefreshTime=30
+planeAlertLowerRowCount=10
 planeAlertTimeOffset=0
 ```
 
-- `scrollSpeed` is new in this change: pixels per second, default 50, recommended trial 30. It is independent of `targetFPS`. Clamped to 1–200; malformed or non-finite values default to 50. The original nominal scroll rate is preserved at 50. The value applies to both horizontal text and vertical train transitions. Lower FPS can mean visually less smooth movement, not slower intended motion.
-- `transportModeCycleCount=1` takes precedence over the duration setting. Aircraft and Plane-Alert details scroll twice, statistics once. Train runs use twice the configured cycle count. v0.7.0 counts completed entries/pages rather than estimating cycle duration.
-- `planeAlertTimeOffset=0` is the recommended setting year-round if the source emits UTC. Timezone conversion is automatic; a nonzero value is an additional manual correction.
-- `apiKey`, `departureStation`, `adsbSourceUrl`, `adsbHomeLat`, `adsbHomeLon` and `planeAlertSourceUrl` must be configured privately for the installation. Direct Plane-Alert URL: `http://<receiver>:8083/cgi/stream.sh?mode=plane-alert&date=all`; ADS-B URL: `http://<receiver>/readsb/data/aircraft.json`.
+- `systemScrollSpeed` sets horizontal and vertical slide speed in pixels per second. Smooth horizontal mode caps each rendered update at one pixel. `systemLowerRowInterval` is the base interval before the app adds reading time.
+- `systemModeCycleCount` takes precedence over `systemModeDurationSeconds`. Aircraft and Watchlist details scroll twice per entry, while Stats scrolls once per window. The display waits for the lower rows to finish their first pass. Train uses twice the configured cycle count.
+- `systemTimeZone=Europe/London` with `planeAlertTimeOffset=0` handles GMT and BST for UTC alerts. A nonzero offset applies an additional correction.
+- Configure `trainApiKey`, `trainDepartureStation`, `adsbSourceUrl`, `adsbHomeLat`, `adsbHomeLon` and `planeAlertSourceUrl` for the installation. The full [configuration guide](docs/04-configuration.md) includes the old-to-new mapping.
 
 ## Source map
 
@@ -94,19 +97,19 @@ python -m pip install pytest -r requirements-common.txt
 PYTHONPATH=src python -m pytest -q
 ```
 
-The application image uses Python 3.12. The independent Python tests workflow and ARMv6/ARM64 container build checks run on PRs without deploying. For actual deployment, use the operator's existing Balena CLI/dashboard workflow, verify the intended fleet and device release, and do not expose the API key. Do not deploy directly from an unreviewed PR.
+The application image uses Python 3.12. The Python tests and ARMv6/ARM64 container build checks run on PRs without deploying. For a device trial, build a Balena draft, pin the intended Pi, and verify the running release and startup logs before testing the OLED. GitHub merge and Balena deployment are separate steps.
 
 ### Scroll-speed acceptance checklist
 
-1. Deploy the reviewed revision to the Zero 2 W and confirm the main service starts and each of the four modes appears.
-2. Set `scrollSpeed=30` in Balena and leave `targetFPS=70`. Verify steady readable horizontal movement and vertical train transitions. Compare with 50 and adjust by preference.
-3. Set the same scroll value on the slower Pi (if available); observe comparable pixel travel per second, accepting lower frame smoothness on constrained hardware.
-4. Ensure each aircraft/alert gets two scrolls, each stats page one, train lower rows retain their 10-second period and columns remain aligned. Test empty list and unavailable source.
-5. Confirm blanking and mode transition images, refresh and persisted records survive normal app restart. Check logs, effective FPS, CPU, memory and visual readability. Capture outcomes in a follow-up change to this file.
+1. Confirm the main service starts and each of the four modes appears.
+2. Check steady horizontal motion and readable pauses between lower-row slides. Use the same FPS and scroll settings for any comparison.
+3. Check the headline with long templates and verify a known route appears in the scrolling details when available.
+4. Verify that the secondary rows finish rotating, mode transitions work, and empty or unavailable feeds recover.
+5. Check blanking hours, persisted statistics and effective FPS after an app restart. Record any differences by Pi model.
 
 ## Current development status
 
-- PRs #41 and #42 are merged into the baseline of v0.7.0. No separate Pi model selector is needed.
-- v0.7.0 implements the user-selected reliability, performance, freshness, backup and maintainability items. The original review and updated status are in `CODE_REVIEW.md`.
-- The Python 3.12 local suite covers both single and dual headless displays, data failures and full mode rotation. ARM container builds and physical OLED acceptance are separate gates.
-- No production deployment is included. Review the PR, back up existing records and verify the release in Balena rather than assuming a merge deploys.
+- PR #46 brought v0.7.10 into `Main4`. v0.7.11 is a Balena draft on the trial device.
+- The Python 3.12 suite passed 173 tests for v0.7.11, including legacy-name compatibility, precedence and headless ADS-B headline rendering.
+- The trial OLED went blank during legacy fleet variable cleanup, when Balena restarted the service several times. The app returned to about 26 FPS with the expected daytime settings, and the operator confirmed that the OLED recovered. A full check of all four modes is still pending before promoting the Balena release. For a device rollback to a release that predates prefixed settings, copy its effective values to legacy names at device scope before pinning the older release.
+- The Zero 2 W trial and removal of its temporary legacy aliases are pending a device upgrade. The [improvement backlog](CODE_REVIEW.md) keeps the earlier review findings.
