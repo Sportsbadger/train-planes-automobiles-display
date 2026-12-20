@@ -1,6 +1,9 @@
 # Release 0.7.12 — recent FPS reporting
 
 - The FPS log now measures the latest active render interval and resets when the screen blanks. Overnight blanking no longer depresses the reported active frame rate. This changes reporting only, not frame pacing.
+- Python 3.12 CI passed 174 tests. Raspberry Pi Zero and Zero 2 W container builds passed.
+- On 20 December 2026, draft Balena release 4596933 was pinned to `rough-tea`. The update completed and the main service ran with a 60 FPS target; initial recent readings were 58.58, 59.34 and 59.28 FPS.
+- The overnight blanking/wake-up check and longer-running observation are pending. PR #48 remains a draft; the other devices were not updated in this trial.
 
 # Release 0.7.11 — clearer display settings
 
