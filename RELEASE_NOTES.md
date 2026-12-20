@@ -1,3 +1,7 @@
+# Release 0.7.12 — recent FPS reporting
+
+- The FPS log now measures the latest active render interval and resets when the screen blanks. Overnight blanking no longer depresses the reported active frame rate. This changes reporting only, not frame pacing.
+
 # Release 0.7.11 — clearer display settings
 
 - Settings use the `system`, `train`, `adsb` and `planeAlert` prefixes. Existing names still work. Keep matching device overrides when migrating fleet variables.

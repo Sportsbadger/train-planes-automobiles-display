@@ -109,6 +109,8 @@ The application image uses Python 3.12. The Python tests and ARMv6/ARM64 contain
 
 ## Current development status
 
+- FPS investigation: the previous effective FPS log called the Luma regulator's cumulative calculation, which can include scheduled blanking. The current development branch reports recent active render-loop FPS and resets its measurement on blanking; physical verification is pending.
+- Deployment update from the operator: both Pis were pinned to Balena release 4577445 (v0.7.11); the Zero 2 W restarted successfully and its matching temporary legacy overrides were removed. The earlier device trial notes below are historical.
 - PR #46 brought v0.7.10 into `Main4`. v0.7.11 is a Balena draft on the trial device.
 - The Python 3.12 suite passed 173 tests for v0.7.11, including legacy-name compatibility, precedence and headless ADS-B headline rendering.
 - The trial OLED went blank during legacy fleet variable cleanup, when Balena restarted the service several times. The app returned to about 26 FPS with the expected daytime settings, and the operator confirmed that the OLED recovered. A full check of all four modes is still pending before promoting the Balena release. For a device rollback to a release that predates prefixed settings, copy its effective values to legacy names at device scope before pinning the older release.
