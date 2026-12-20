@@ -100,5 +100,5 @@ data:
     - planeAlertDisplayCount: 30
     - planeAlertLowerRowCount:
     - planeAlertTimeOffset: 0
-version: 0.7.11
+version: 0.7.12
 

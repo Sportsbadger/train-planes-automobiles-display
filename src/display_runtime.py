@@ -37,6 +37,31 @@ class TrainPageClock:
         return self.completed_pages * self.period + elapsed
 
 
+class ActiveFrameRate:
+    """Measure recent render-loop FPS, excluding periods when the screen is blank."""
+
+    def __init__(self, interval):
+        self.interval = interval
+        self.reset()
+
+    def reset(self):
+        self.started_at = None
+        self.frames = 0
+
+    def sample(self, now):
+        if self.started_at is None:
+            self.started_at = now
+            return None
+        self.frames += 1
+        elapsed = now - self.started_at
+        if elapsed < self.interval:
+            return None
+        fps = self.frames / elapsed
+        self.started_at = now
+        self.frames = 0
+        return fps
+
+
 def cycle_finished(mode: str, pages: int, entry_count: int, run_count: int) -> bool:
     return pages >= max(1, entry_count) * max(1, run_count) * (2 if mode == "train" else 1)
 

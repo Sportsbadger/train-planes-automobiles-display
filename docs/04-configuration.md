@@ -66,7 +66,7 @@ Existing Balena names continue to work. A new name takes precedence when both na
 |`systemScreenRotation` | `2` (rotates the output of the OLED, 0 for when using the desk stand, 2 for the monitor mount ([docs](https://luma-oled.readthedocs.io/en/latest/api-documentation.html#luma.oled.device.ssd1322)))
 |`systemScreenBlankHours` | `1-6` (hours during which the screen will be blank and data will not refresh - leave blank to never blank)
 | `systemDualScreen` | `True` (if you are using two displays)
-| `systemFPSTime` | `10` (adjusts how often the effective FPS is displayed)
+| `systemFPSTime` | `10` (seconds between recent active render-loop FPS reports; the measurement resets when the screen blanks)
 | `systemPerformanceTiming` | `False` (set `True` on an individual device to log refresh and view-build timings, render-loop stalls and OLED gaps during horizontal motion on the primary display)
 | `systemFastOledPacking` | `False` (set `True` on an individual device to convert monochrome pixels in batches before sending them to the SSD1322. Frame regions, SPI settings and scroll speed are the same.)
 | `systemHeadless` | `True` (outputs to noop serial device rather than serial port; useful for running on a development machine)

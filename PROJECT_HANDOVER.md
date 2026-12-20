@@ -1,14 +1,14 @@
 # Project handover — Train, Planes and Automobiles Display
 
-- **Updated** 2026-12-12
+- **Updated** 2026-12-20
 - **Repository** https://github.com/Sportsbadger/train-planes-automobiles-display
 - **Default branch** `Main4`
-- **GitHub baseline** v0.7.10, merged PR #46
-- **Current development and device trial** v0.7.11
+- **GitHub baseline** v0.7.11, merged PR #47 on `Main4`
+- **Current development and device trial** v0.7.12, draft PR #48
 
 This is the starting point for a future developer or AI session. Read this file, the [configuration guide](docs/04-configuration.md), and [CODE_REVIEW.md](CODE_REVIEW.md) before making changes. Treat the source and current Balena release as authoritative; do not assume the deployed code always matches GitHub HEAD.
 
-## Progress through v0.7.11
+## Progress through v0.7.12
 
 | Versions | Changes |
 |---|---|
@@ -16,6 +16,7 @@ This is the starting point for a future developer or AI session. Read this file,
 | v0.7.6–v0.7.8 | Lower rows slide through pairs in the aircraft, Watchlist and Stats modes. Separate limits control featured and lower-row entries. Pair changes are 20% less frequent, with the extra time spent reading the rows. |
 | v0.7.9–v0.7.10 | A standing-data callsign lookup fills missing routes. The route appears in the scrolling details, and long headline text is shortened to keep both sides readable. |
 | v0.7.11 | Consistent Balena variable prefixes with legacy aliases, two ADS-B headline templates listed in the app definition, and a README reference for all 41 ADS-B placeholders. |
+| v0.7.12 | Report FPS over the latest active interval and reset the measurement on screen blanking. Frame pacing is unchanged. |
 
 See the [release notes](RELEASE_NOTES.md) for the change and verification log. The existing JSON records setting resolves to a sibling SQLite file with a one-time import. Keep the legacy JSON and back up the database off-device before changing the persistent `/data` mount.
 
@@ -34,9 +35,9 @@ The screen shows a transition image between modes. It uses a background refresh 
 
 ## Hardware / deployment context
 
-- The fleet has an original Raspberry Pi and a Pi Zero 2 W. The original Pi was online for the v0.7.11 draft trial. The Zero 2 W was offline on an older release at the last check. The receiver running readsb and Plane-Alert is a separate device.
+- Balena lists `rough-tea` and `slim-forest` (Pi Zero 2 W devices) and `spring-shadow` (original Pi). On 20 December, both Zero 2 W devices were updated to the v0.7.12 draft; `spring-shadow` was last seen offline and pinned to v0.7.11. The receiver running readsb and Plane-Alert is separate.
 - Balena handles the board type. The hardware guide documents the OLED wiring and mounts. A past intermittent blanking issue was resolved by re-soldering a poor ground joint.
-- The v0.7.11 migration moved 27 fleet settings to their prefixed names and renamed five overrides on the trial device. Balena verified the values before the duplicate fleet names were removed. The older Pi retains equivalent legacy variables at device scope so it can reconnect on its current release.
+- The v0.7.11 migration moved 27 fleet settings to prefixed names and renamed five overrides on the original trial device. Matching temporary legacy overrides were later removed from `slim-forest`. Check actual device overrides before changing fleet settings or rolling back.
 - Balena applies device overrides to the same variable name. The app then prefers the new name when both a canonical name and an alias reach it. Copy device overrides before adding new fleet defaults. When upgrading the older Pi, compare its legacy values with the new fleet settings and migrate any intended device differences before removing those aliases.
 - Keep deployment secrets, device identifiers and installation-specific endpoints in Balena.
 
@@ -109,7 +110,9 @@ The application image uses Python 3.12. The Python tests and ARMv6/ARM64 contain
 
 ## Current development status
 
-- PR #46 brought v0.7.10 into `Main4`. v0.7.11 is a Balena draft on the trial device.
-- The Python 3.12 suite passed 173 tests for v0.7.11, including legacy-name compatibility, precedence and headless ADS-B headline rendering.
-- The trial OLED went blank during legacy fleet variable cleanup, when Balena restarted the service several times. The app returned to about 26 FPS with the expected daytime settings, and the operator confirmed that the OLED recovered. A full check of all four modes is still pending before promoting the Balena release. For a device rollback to a release that predates prefixed settings, copy its effective values to legacy names at device scope before pinning the older release.
-- The Zero 2 W trial and removal of its temporary legacy aliases are pending a device upgrade. The [improvement backlog](CODE_REVIEW.md) keeps the earlier review findings.
+- The operator reported that `rough-tea` showed about 38 FPS after three days, although its display looked smooth. Luma 2.6.0's previous calculation averaged over the whole app runtime, including scheduled blanking. This is a plausible explanation; it does not rule out a real slowdown at other times.
+- [PR #48](https://github.com/Sportsbadger/train-planes-automobiles-display/pull/48) is open as a draft against `Main4`. Python 3.12 CI passed 174 tests; container builds passed for both Pi Zero and Pi Zero 2 W.
+- On 20 December, Balena draft release **4596933** (`0.7.12-1797777641206`) was pinned to `rough-tea`. Balena showed update complete, matching current and target releases, and the main service running. Startup reported a 60 FPS target, 30 px/s scroll speed and fast OLED packing enabled. Initial active-interval readings were 58.58, 59.34 and 59.28 FPS. These are immediate post-update readings, not a long-running test.
+- Later on 20 December, `slim-forest` was pinned to the same draft release. Balena showed update complete, current and target releases matching, and the main service running; its first recent active reading was 58.46 FPS against a 60 FPS target.
+- Next: check the devices resume normally after overnight blanking and report recent active FPS without the blanking period depressing it; observe display smoothness and mode rotation. Then consider merging PR #48 or updating `spring-shadow`.
+- v0.7.11 is Balena release **4577445** and remains the rollback target. Before rolling back to a release older than v0.7.11, copy effective values to legacy variable names at device scope. The [improvement backlog](CODE_REVIEW.md) retains earlier review findings.

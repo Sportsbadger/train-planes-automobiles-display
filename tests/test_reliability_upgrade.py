@@ -19,7 +19,7 @@ from adsb_records import (
 )
 from bitmap_cache import BitmapTextCache
 from config import loadConfig
-from display_runtime import DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished, deduplicate_display
+from display_runtime import ActiveFrameRate, DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished, deduplicate_display
 from plane_alert import PlaneAlertHistoryCache, parse_plane_alerts
 from route_cache import RouteCache
 from refresh_cache import AsyncRefreshCache
@@ -40,6 +40,21 @@ class ImmediateExecutor:
 
     def shutdown(self, *args, **kwargs):
         pass
+
+
+def test_recent_frame_rate_uses_each_interval_and_resets_for_blanking():
+    rate = ActiveFrameRate(interval=2)
+    assert rate.sample(0) is None
+    assert rate.sample(1) is None
+    assert rate.sample(2) == 1
+    assert rate.sample(2.5) is None
+    assert rate.sample(3) is None
+    assert rate.sample(3.5) is None
+    assert rate.sample(4) == 2
+    rate.reset()
+    assert rate.sample(36000) is None
+    assert rate.sample(36001) is None
+    assert rate.sample(36002) == 1
 
 
 def soap_board(services):

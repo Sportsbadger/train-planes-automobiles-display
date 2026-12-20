@@ -51,7 +51,7 @@ from transport_modes import (
 from refresh_cache import AsyncRefreshCache
 from bitmap_cache import BitmapTextCache
 from display_runtime import (
-    DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished,
+    ActiveFrameRate, DisplayTiming, ModeMetadataCache, TrainPageClock, cycle_finished,
     deduplicate_display, log_operation_timing,
 )
 from route_cache import RouteCache
@@ -1521,7 +1521,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
 
         timeAtStart = 0
         timeNow = time.monotonic()
-        timeFPS = time.monotonic()
+        frame_rate = ActiveFrameRate(config['fpsTime'])
         lastCacheRefreshCheck = 0.0
         prefetchedForModeSwitch: str | None = None
         activeScrollCompletion: ScrollCompletion | None = None
@@ -1541,6 +1541,7 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
             with regulator:
                 if len(blankHours) == 2 and isRun(*blankHours, check_time=datetime.now(config["timeZone"]).time()):
                     if not screen_is_blank:
+                        frame_rate.reset()
                         if timing is not None:
                             timing.frame(None, time.monotonic())
                             timing.reset_scroll()
@@ -1557,11 +1558,11 @@ def main(max_frames: int | None = None, *, should_stop: Callable[[], bool] | Non
                         timeAtStart = 0
                         if record_writer is not None:
                             record_writer.set_pause(0.0)
-                    if timeNow - timeFPS >= config['fpsTime']:
-                        timeFPS = time.monotonic()
-                        print('Effective FPS: ' + str(round(regulator.effective_FPS(), 2)))
                     previousMode = modeState.active_mode
                     now_monotonic = time.monotonic()
+                    recent_fps = frame_rate.sample(now_monotonic)
+                    if recent_fps is not None:
+                        print(f'Effective FPS (recent active interval): {recent_fps:.2f}')
                     if timing is not None:
                         timing.frame(previousMode, now_monotonic)
                     active_snapshot = None
